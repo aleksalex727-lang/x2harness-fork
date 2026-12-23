@@ -442,15 +442,15 @@ export default {
         selected = matches.filter((item) => item.fate !== "reverted")
         if (selected.length === 0) return `already reverted: ${wanted} in ${id}`
       } else {
+        const reverted = op.files.filter((item) => item.fate === "reverted")
+        if (reverted.length > 0) notes.push(`already reverted: ${reverted.map((item) => item.path).join(", ")}`)
+        selected = op.files.filter((item) => item.fate === "applied")
+        if (selected.length === 0) return `already reverted: ${id}`
         if (op.files.length > 1 && !all) {
           const example = `/x2-undo ${id} --all${op.files.some((item) => item.fate === "applied" && !item.existedBefore) ? " --delete" : ""}`
           return `multi-file operation ${id} requires --all: ${op.files.map((item) => item.path).join(", ")}; example: ${example}`
         }
-        const reverted = op.files.filter((item) => item.fate === "reverted")
-        if (reverted.length > 0) notes.push(`already reverted: ${reverted.map((item) => item.path).join(", ")}`)
-        selected = op.files.filter((item) => item.fate === "applied")
       }
-      if (selected.length === 0) return `already reverted: ${id}`
 
       const paths = new Set(selected.map((item) => item.path))
       const blockers = list.slice(index + 1).filter((other) =>
@@ -507,7 +507,7 @@ export default {
       }
       await saveOp(op)
       return [
-        `reverted ${id}:`,
+        done.length === 0 && failed.length > 0 ? `revert failed ${id}:` : `reverted ${id}:`,
         ...done.map((line) => `  ${line}`),
         ...notes.map((line) => `  ${line}`),
         ...failed.map((line) => `  failed: ${line}`),

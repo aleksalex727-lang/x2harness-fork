@@ -23,7 +23,7 @@
 | `plugins/x2-change-journal.ts` | журнал правок `write`/`edit`/`patch`, read-only tool `x2_changes` (`list`/`diff`) и команды `/x2-changes`, `/x2-undo` | выключен (`off`) | `X2_CHANGE_JOURNAL=1`; опции `enabled` (строго boolean, перекрывает env), `maxFileBytes=262144`, `maxOperations=50`, `maxDiffLines=200` (целые > 0); команды видны всегда и при `off` отвечают `journal: disabled (...)` |
 
 Журнал снимает before/after только для обычных UTF-8-файлов внутри workspace (без NUL, ≤ `maxFileBytes`),
-Симлинки, бинарники, файлы вне workspace, слишком большие и нечитаемые (`unreadable`) файлы не
+симлинки, бинарники, файлы вне workspace, слишком большие и нечитаемые (`unreadable`) файлы не
 журналируются (fail-open, `skipped`, `last skip`), при переполнении `maxOperations` старейшая запись
 эвиктится (`evicted`); содержимое файлов не печатается в логи. Откат выполняет **только пользователь**
 командой `/x2-undo <id> [file] [--all] [--delete]`
