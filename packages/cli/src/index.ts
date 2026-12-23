@@ -144,7 +144,7 @@ Effect.gen(function* () {
     local: OPENCODE_LOCAL,
     args: loggedArgs,
   })
-  return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION })
+  return yield* Runtime.run(Commands, Handlers, { version: OPENCODE_VERSION + "-x2harness" })
 }).pipe(
   Effect.catchCause((cause) =>
     Effect.logError("cli process failed", {
