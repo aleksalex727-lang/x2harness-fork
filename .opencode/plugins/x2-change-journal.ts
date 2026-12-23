@@ -16,12 +16,16 @@ import os from "node:os"
 import path from "node:path"
 
 const OP_PREFIX = "x2-change-journal:op:"
+const PENDING_PREFIX = "x2-change-journal:pending:"
 const META_KEY = "x2-change-journal:meta"
 const TX_KEY = "x2-change-journal:tx"
 const WATCHED = new Set(["write", "edit", "patch"])
 const SCAN_LIMIT = 100
 const PENDING_MAX = 64
 const PENDING_TTL_MS = 60_000
+const SKIP_REASONS = new Set(["unreadable", "binary", "too large", "symlink", "outside workspace"])
+
+let lockSeq = 0
 
 function positiveIntOption(options, name, fallback) {
   const value = options[name]
@@ -187,6 +191,180 @@ function validMode(value) {
   return Number.isInteger(value) && value >= 0 && value <= 0o777 ? value : undefined
 }
 
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+function isRecord(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value))
+}
+
+/** @param {unknown} value @returns {value is string} */
+function isNonEmptyString(value) {
+  return typeof value === "string" && value !== ""
+}
+
+/** @param {unknown} value @returns {value is boolean} */
+function isBoolean(value) {
+  return typeof value === "boolean"
+}
+
+/** @param {unknown} value @returns {value is string | null} */
+function isText(value) {
+  return value === null || typeof value === "string"
+}
+
+/**
+ * @typedef {{ path: string, existedBefore: boolean, existsAfter: boolean, before: string | null, after: string | null, fate: string, modeBefore?: number }} RecoveryFile
+ * @typedef {{ id: string, sessionID: string, agent: string, tool: string, outcome: string, createdAt: string, files: RecoveryFile[], restoredByRecovery?: boolean }} RecoveryOp
+ * @typedef {{ opID: string, selected: string[], op: Record<string, unknown> | null, startedAt: string }} ParsedTx
+ */
+
+/**
+ * @param {unknown} raw
+ * @returns {ParsedTx | null}
+ */
+function parseTx(raw) {
+  let tx = raw
+  if (typeof raw === "string") {
+    try {
+      tx = JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  if (!isRecord(tx)) return null
+  const op = isRecord(tx.op) ? tx.op : null
+  const opID = isNonEmptyString(tx.opID) ? tx.opID : op && isNonEmptyString(op.id) ? op.id : null
+  if (!opID) return null
+  /** @type {string[]} */
+  const selected = []
+  if (Array.isArray(tx.selected)) {
+    for (const item of tx.selected) if (typeof item === "string") selected.push(item)
+  }
+  /** @type {string[]} */
+  const fromFiles = []
+  if (op && Array.isArray(op.files)) {
+    for (const item of op.files) {
+      if (isRecord(item) && typeof item.path === "string") fromFiles.push(item.path)
+    }
+  }
+  return {
+    opID,
+    selected: selected.length > 0 ? selected : fromFiles,
+    op,
+    startedAt: isNonEmptyString(tx.startedAt) ? tx.startedAt : new Date().toISOString(),
+  }
+}
+
+/** @param {unknown} value @returns {Record<string, unknown>[]} */
+function recoveryFileEntries(value) {
+  if (!Array.isArray(value)) return []
+  /** @type {Record<string, unknown>[]} */
+  const entries = []
+  for (const item of value) {
+    if (isRecord(item) && typeof item.path === "string") entries.push(item)
+  }
+  return entries
+}
+
+/** @param {Record<string, unknown>} item @returns {boolean} */
+function isUsableRecoveryFile(item) {
+  return (
+    isBoolean(item.existedBefore) ||
+    isBoolean(item.existsAfter) ||
+    isText(item.before) ||
+    isText(item.after) ||
+    isNonEmptyString(item.fate) ||
+    validMode(item.modeBefore) !== undefined
+  )
+}
+
+/**
+ * @param {unknown} current
+ * @param {Record<string, unknown> | null} txOp
+ * @param {string} opID
+ * @param {string} startedAt
+ * @returns {{ op: RecoveryOp, restored: boolean }}
+ */
+function mergeOpWithTx(current, txOp, opID, startedAt) {
+  const currentValid = isRecord(current)
+  let restored = !currentValid
+  const base = currentValid ? structuredClone(current) : {}
+  const cur = currentValid ? current : {}
+  const tx = txOp ?? {}
+
+  /** @type {RecoveryOp} */
+  const op = { ...base, id: opID, sessionID: "unknown", agent: "unknown", tool: "write", outcome: "applied", createdAt: startedAt, files: [] }
+
+  /** @param {string} field @param {(value: unknown) => boolean} valid @param {string} fallback @returns {string} */
+  const pickString = (field, valid, fallback) => {
+    if (valid(cur[field])) return String(cur[field])
+    if (valid(tx[field])) {
+      restored = true
+      return String(tx[field])
+    }
+    return fallback
+  }
+  op.sessionID = pickString("sessionID", isNonEmptyString, "unknown")
+  op.agent = pickString("agent", isNonEmptyString, "unknown")
+  op.tool = pickString("tool", isNonEmptyString, "write")
+  op.outcome = pickString("outcome", isNonEmptyString, "applied")
+  op.createdAt = pickString("createdAt", isNonEmptyString, startedAt)
+
+  /** @type {Map<string, { cur: Record<string, unknown> | undefined, tx: Record<string, unknown> | undefined }>} */
+  const byPath = new Map()
+  for (const item of recoveryFileEntries(cur.files).filter(isUsableRecoveryFile)) {
+    const path = String(item.path)
+    const pair = byPath.get(path) ?? { cur: undefined, tx: undefined }
+    pair.cur = item
+    byPath.set(path, pair)
+  }
+  for (const item of recoveryFileEntries(tx.files).filter(isUsableRecoveryFile)) {
+    const path = String(item.path)
+    const pair = byPath.get(path) ?? { cur: undefined, tx: undefined }
+    if (pair.tx === undefined) {
+      pair.tx = item
+      if (pair.cur === undefined) restored = true
+    }
+    byPath.set(path, pair)
+  }
+
+  /** @type {RecoveryFile[]} */
+  const files = []
+  for (const [path, pair] of byPath) {
+    /** @param {string} field @param {(value: unknown) => boolean} valid @param {unknown} fallback @returns {unknown} */
+    const pickField = (field, valid, fallback) => {
+      if (pair.cur && valid(pair.cur[field])) return pair.cur[field]
+      if (pair.tx && valid(pair.tx[field])) {
+        restored = true
+        return pair.tx[field]
+      }
+      return fallback
+    }
+    const existedBefore = Boolean(pickField("existedBefore", isBoolean, false))
+    const existsAfter = Boolean(pickField("existsAfter", isBoolean, false))
+    const before = pickField("before", isText, null)
+    const after = pickField("after", isText, null)
+    const fate = String(pickField("fate", isNonEmptyString, "unknown"))
+    const modeBefore = pickField("modeBefore", (value) => validMode(value) !== undefined, undefined)
+    /** @type {RecoveryFile} */
+    const file = {
+      path,
+      existedBefore,
+      existsAfter,
+      before: /** @type {string | null} */ (before),
+      after: /** @type {string | null} */ (after),
+      fate,
+      ...(modeBefore === undefined ? {} : { modeBefore: /** @type {number} */ (modeBefore) }),
+    }
+    files.push(file)
+  }
+  op.files = files
+  if (restored) op.restoredByRecovery = true
+  return { op, restored }
+}
+
 function compactDiff(beforeLines, afterLines, limit) {
   let prefix = 0
   while (
@@ -269,29 +447,75 @@ export function classifyRevertFate(snapshot, item) {
 }
 
 /**
- * @param {{ text: string | null } | { reason: string }} snapshot
+ * @typedef {{ text: string | null; mode?: number } | { reason: string }} RevertSnapshot
+ * @typedef {{ afterMode?: number; beforeMode?: number }} ExpectedCompensationModes
+ */
+
+/**
+ * @param {RevertSnapshot} snapshot
+ * @returns {number | undefined}
+ */
+function snapshotMode(snapshot) {
+  return "mode" in snapshot ? snapshot.mode : undefined
+}
+
+/**
+ * @param {RevertSnapshot} snapshot
  * @param {{ existedBefore: boolean; existsAfter: boolean; after: string | null }} item
+ * @param {number} [expectedMode]
  * @returns {null | { category: "changed externally", cause: string }}
  */
-export function checkAfterState(snapshot, item) {
+export function checkAfterState(snapshot, item, expectedMode) {
   if ("reason" in snapshot) return { category: "changed externally", cause: snapshot.reason }
   if (!item.existsAfter) {
     return snapshot.text === null ? null : { category: "changed externally", cause: "unexpectedly present" }
   }
   if (snapshot.text === null) return { category: "changed externally", cause: "unexpectedly missing" }
-  return snapshot.text === item.after ? null : { category: "changed externally", cause: "content changed" }
+  if (snapshot.text !== item.after) return { category: "changed externally", cause: "content changed" }
+  if (expectedMode !== undefined && snapshotMode(snapshot) !== expectedMode) {
+    return { category: "changed externally", cause: "mode changed" }
+  }
+  return null
 }
 
 /**
- * @param {{ text: string | null } | { reason: string }} snapshot
+ * @param {RevertSnapshot} snapshot
  * @param {{ existedBefore: boolean; before: string | null; existsAfter: boolean; after: string | null }} item
+ * @param {ExpectedCompensationModes} [expectedModes]
  * @returns {"unchanged" | "restore" | "changed externally"}
  */
-export function classifyCompensation(snapshot, item) {
+export function classifyCompensation(snapshot, item, expectedModes) {
   const fate = classifyRevertFate(snapshot, item)
-  if (fate === "applied") return "unchanged"
-  if (fate === "reverted") return "restore"
+  const mode = snapshotMode(snapshot)
+  if (fate === "applied") {
+    return expectedModes && expectedModes.afterMode !== undefined && mode !== expectedModes.afterMode
+      ? "changed externally"
+      : "unchanged"
+  }
+  if (fate === "reverted") {
+    return expectedModes && expectedModes.beforeMode !== undefined && mode !== expectedModes.beforeMode
+      ? "changed externally"
+      : "restore"
+  }
   return "changed externally"
+}
+
+/**
+ * @param {RevertSnapshot} snapshot
+ * @param {{ existedBefore: boolean; before: string | null; existsAfter: boolean; after: string | null }} item
+ * @param {ExpectedCompensationModes} expectedModes
+ * @returns {string}
+ */
+function compensationCause(snapshot, item, expectedModes) {
+  const fate = classifyRevertFate(snapshot, item)
+  const mode = snapshotMode(snapshot)
+  if (fate === "applied" && expectedModes.afterMode !== undefined && mode !== expectedModes.afterMode) {
+    return "mode changed"
+  }
+  if (fate === "reverted" && expectedModes.beforeMode !== undefined && mode !== expectedModes.beforeMode) {
+    return "mode changed"
+  }
+  return checkAfterState(snapshot, item)?.cause ?? "content changed"
 }
 
 /**
@@ -314,6 +538,7 @@ export function snapshotLimit(maxFileBytes, item) {
  *   rolledBack: string[]; unchanged: string[];
  *   rollbackFailed: { path: string; category: string; cause: string }[];
  *   notes: string[]; remainingApplied: string[]; reverted: string[]; unknown: string[];
+ *   unknownMode?: string[];
  *   journalUnsaved?: boolean;
  * }} input
  * @returns {string}
@@ -337,9 +562,12 @@ export function formatRevertFailure(input) {
       )
     }
     if (input.remainingApplied.length > 0) lines.push(`  next: fix the cause, then ${input.retryCommand}`)
+    const modeUnknown = new Set(input.unknownMode ?? [])
     for (const file of input.unknown) {
       lines.push(
-        `  next: ${file}: content is unknown (does not match before or after); restore from git/backup, automatic undo is not possible`,
+        modeUnknown.has(file)
+          ? `  next: ${file}: mode changed externally (does not match recorded mode); restore from git/backup, automatic undo is not possible`
+          : `  next: ${file}: content is unknown (does not match before or after); restore from git/backup, automatic undo is not possible`,
       )
     }
   } else {
@@ -389,6 +617,222 @@ function applyFileState(action, exists, text, mode) {
   } catch (error) {
     return { category: "write failed", cause: sanitizeFsError(error) }
   }
+}
+
+/**
+ * @typedef {{
+ *   item: {
+ *     path: string; existedBefore: boolean; existsAfter: boolean;
+ *     before: string | null; after: string | null; fate: string; modeBefore?: number
+ *   };
+ *   full: string;
+ *   mode: number | undefined
+ * }} RevertAction
+ * @typedef {{
+ *   beforeStep?: (info: {index: number, path: string, full: string, action: RevertAction}) => void | Promise<void>,
+ *   beforeCompensate?: (info: {index: number, path: string, full: string, action: RevertAction}) => void | Promise<void>
+ * }} RevertStepHooks
+ */
+
+/**
+ * @param {{
+ *   id: string; retryCommand: string; actions: RevertAction[];
+ *   op: {id: string, files: Array<{path: string, fate: string}>};
+ *   originalFates: string[]; notes: string[]; selected: Array<{path: string, fate: string}>;
+ *   maxFileBytes: number; realRoot: string;
+ *   storage: {
+ *     saveOpLocked: (op: object) => Promise<boolean>,
+ *     removeTxLocked: () => Promise<void>,
+ *     reconcileLastRecoveryLocked: (op: object) => Promise<void>
+ *   }
+ * }} input
+ * @param {RevertStepHooks} [hooks]
+ * @returns {Promise<string>}
+ */
+export async function executeRevertSteps(input, hooks) {
+  const { id, retryCommand, actions, op, originalFates, notes, selected, maxFileBytes, realRoot, storage } = input
+  const restoreFates = () => {
+    op.files.forEach((item, i) => {
+      item.fate = originalFates[i]
+    })
+  }
+  const fatesChanged = () => op.files.some((item, i) => item.fate !== originalFates[i])
+  const selectedFates = () => ({
+    remainingApplied: selected.filter((item) => item.fate === "applied").map((item) => item.path),
+    reverted: selected.filter((item) => item.fate === "reverted").map((item) => item.path),
+    unknown: selected.filter((item) => item.fate === "unknown").map((item) => item.path),
+  })
+
+  const unknownMode = []
+  const conflicts = []
+  for (const action of actions) {
+    const resolved = resolveTarget(realRoot, action.item.path)
+    if (resolved.reason) {
+      action.item.fate = "unknown"
+      conflicts.push({ path: action.item.path, category: "changed externally", cause: resolved.reason })
+      continue
+    }
+    const snapshot = readSnapshot(resolved.full, snapshotLimit(maxFileBytes, action.item))
+    const conflict = checkAfterState(snapshot, action.item, action.mode)
+    if (conflict) {
+      action.item.fate = classifyRevertFate(snapshot, action.item)
+      conflicts.push({ path: action.item.path, ...conflict })
+    }
+  }
+  if (conflicts.length > 0) {
+    let saved = false
+    const changed = fatesChanged()
+    if (changed) saved = await storage.saveOpLocked(op)
+    if (saved) {
+      await storage.removeTxLocked()
+      await storage.reconcileLastRecoveryLocked(op)
+    } else if (!changed) {
+      await storage.removeTxLocked()
+    } else {
+      restoreFates()
+    }
+    return formatRevertFailure({
+      id,
+      retryCommand,
+      failed: conflicts,
+      rolledBack: [],
+      unchanged: [],
+      rollbackFailed: [],
+      notes,
+      ...selectedFates(),
+      journalUnsaved: changed && !saved,
+    })
+  }
+
+  const attempted = []
+  let failed = []
+  let failedStepIndex = -1
+  for (let i = 0; i < actions.length; i++) {
+    const action = actions[i]
+    if (hooks?.beforeStep) {
+      await hooks.beforeStep({ index: i, path: action.item.path, full: action.full, action })
+    }
+    const snapshot = readSnapshot(action.full, snapshotLimit(maxFileBytes, action.item))
+    const conflict = checkAfterState(snapshot, action.item, action.mode)
+    if (conflict) {
+      failed = [{ path: action.item.path, ...conflict }]
+      failedStepIndex = i
+      action.item.fate = classifyRevertFate(snapshot, action.item)
+      break
+    }
+    attempted.push(action)
+    const error = applyFileState(
+      action,
+      action.item.existedBefore,
+      action.item.before,
+      action.item.existedBefore ? validMode(action.item.modeBefore) : undefined,
+    )
+    if (error) {
+      failed = [{ path: action.item.path, ...error }]
+      break
+    }
+  }
+
+  if (failed.length === 0) {
+    for (const action of actions) action.item.fate = "reverted"
+    const saved = await storage.saveOpLocked(op)
+    if (saved) {
+      await storage.removeTxLocked()
+      await storage.reconcileLastRecoveryLocked(op)
+    } else {
+      restoreFates()
+    }
+    return [
+      `reverted ${id}:`,
+      ...actions.map((action) => `  ${action.item.existedBefore ? "restored" : "deleted"} ${action.item.path}`),
+      ...notes.map((line) => `  ${line}`),
+      ...(saved
+        ? []
+        : ["  warning: journal entry not saved; files were reverted, journal will be reconciled on next access"]),
+    ].join("\n")
+  }
+
+  const compensation = new Map()
+  for (let i = attempted.length - 1; i >= 0; i--) {
+    const action = attempted[i]
+    if (hooks?.beforeCompensate) {
+      await hooks.beforeCompensate({ index: i, path: action.item.path, full: action.full, action })
+    }
+    const limit = snapshotLimit(maxFileBytes, action.item)
+    const current = readSnapshot(action.full, limit)
+    const expectedModes = {
+      afterMode: action.mode,
+      beforeMode: action.item.existedBefore ? validMode(action.item.modeBefore) : undefined,
+    }
+    const decision = classifyCompensation(current, action.item, expectedModes)
+    if (decision === "unchanged") {
+      compensation.set(i, { kind: "unchanged" })
+      continue
+    }
+    if (decision === "changed externally") {
+      const cause = compensationCause(current, action.item, expectedModes)
+      const fate = classifyRevertFate(current, action.item)
+      action.item.fate = fate === "applied" ? "applied" : "unknown"
+      if (fate === "reverted") unknownMode.push(action.item.path)
+      compensation.set(i, {
+        kind: "rollbackFailed",
+        failure: { category: "changed externally", cause },
+      })
+      continue
+    }
+    const error = applyFileState(action, action.item.existsAfter, action.item.after, action.mode)
+    const confirmed = classifyRevertFate(readSnapshot(action.full, limit), action.item)
+    if (confirmed === "applied") {
+      compensation.set(i, error ? { kind: "rollbackFailed", failure: error } : { kind: "rolledBack" })
+    } else if (confirmed === "reverted") {
+      action.item.fate = "reverted"
+      compensation.set(i, {
+        kind: "rollbackFailed",
+        failure: error ?? { category: "state unknown", cause: "state mismatch" },
+      })
+    } else {
+      action.item.fate = "unknown"
+      compensation.set(i, {
+        kind: "rollbackFailed",
+        failure: { category: "state unknown", cause: "state mismatch" },
+      })
+    }
+  }
+
+  const rolledBack = []
+  const unchanged = []
+  const rollbackFailed = []
+  for (let i = 0; i < actions.length; i++) {
+    if (i === failedStepIndex) continue
+    const entry = compensation.get(i) ?? { kind: "unchanged" }
+    const file = actions[i].item.path
+    if (entry.kind === "rolledBack") rolledBack.push(file)
+    else if (entry.kind === "unchanged") unchanged.push(file)
+    else rollbackFailed.push({ path: file, ...entry.failure })
+  }
+  const changed = fatesChanged()
+  let saved = false
+  if (changed) saved = await storage.saveOpLocked(op)
+  if (saved) {
+    await storage.removeTxLocked()
+    await storage.reconcileLastRecoveryLocked(op)
+  } else if (!changed) {
+    await storage.removeTxLocked()
+  } else {
+    restoreFates()
+  }
+  return formatRevertFailure({
+    id,
+    retryCommand,
+    failed,
+    rolledBack,
+    unchanged,
+    rollbackFailed,
+    notes,
+    ...selectedFates(),
+    ...(rollbackFailed.length > 0 ? { unknownMode } : {}),
+    journalUnsaved: changed && !saved,
+  })
 }
 
 export default {
@@ -445,7 +889,7 @@ export default {
     if (!enabled) return () => commandRegistration?.dispose?.()
 
     let counter = 0
-    const nextID = () => `chg_${Date.now().toString(36)}_${++counter}`
+    const nextID = () => `chg_${Date.now().toString(36)}${process.pid.toString(36)}_${++counter}`
     const pending = new Map()
     const prunePending = (now) => {
       for (const [key, entry] of pending) {
@@ -454,7 +898,7 @@ export default {
       while (pending.size >= PENDING_MAX) pending.delete(pending.keys().next().value)
     }
     let journalTail = Promise.resolve()
-    let lockSeq = 0
+    const pendingToken = `${process.pid}_${Date.now()}_${++lockSeq}`
     let unrecorded = 0
 
     const enqueue = (task) => {
@@ -619,10 +1063,186 @@ export default {
      * }} RecoveryInfo
      */
 
+    /** @param {string} eventID @returns {string} */
+    const pendingIntentPath = (eventID) => PENDING_PREFIX + eventID
+
+    /** @param {string} key */
+    const removePendingIntentByKey = async (key) => {
+      try {
+        await ctx.storage.remove(key)
+      } catch {
+        console.warn("[x2-change-journal] pending intent cleanup failed")
+      }
+    }
+
+    /** @param {string} eventID */
+    const removePendingIntent = (eventID) => removePendingIntentByKey(pendingIntentPath(eventID))
+
+    /**
+     * @param {object} intent
+     * @returns {boolean}
+     */
+    const isAbandonedIntent = (intent) => {
+      const at = intent.at
+      const validPid = Number.isInteger(intent.pid) && intent.pid > 0
+      const validToken = typeof intent.token === "string" && intent.token !== ""
+      if (validToken && intent.token === pendingToken) return false
+      if (validPid) {
+        if (intent.pid === process.pid) return true
+        return !isPidAlive(intent.pid)
+      }
+      return Date.now() - (Number.isFinite(at) ? at : 0) > PENDING_TTL_MS
+    }
+
+    /**
+     * @param {boolean} txWroteRecovery
+     * @returns {Promise<{restored: number, skipped: number, unreadable: number, note: string | null, pendingSave: boolean}>}
+     */
+    const recoverPendingLocked = async (txWroteRecovery) => {
+      const result = { restored: 0, skipped: 0, unreadable: 0, note: null, pendingSave: false }
+      let keys
+      try {
+        keys = []
+        let after
+        for (;;) {
+          const page = await ctx.storage.scan({
+            prefix: PENDING_PREFIX,
+            ...(after === undefined ? {} : { after }),
+            limit: SCAN_LIMIT,
+          })
+          const batch = page?.entries ?? []
+          keys.push(...batch.map((entry) => entry.key))
+          if (batch.length === 0 || page?.next === undefined) break
+          after = page.next
+        }
+      } catch {
+        warn("storage scan failed")
+        return result
+      }
+      for (const key of keys) {
+        let raw
+        try {
+          raw = await ctx.storage.get(key)
+        } catch {
+          warn("storage read failed")
+          result.unreadable++
+          continue
+        }
+        if (raw && typeof raw === "object" && !isAbandonedIntent(raw)) continue
+        const intent = raw && typeof raw === "object" ? raw : null
+        if (!intent || typeof intent.opID !== "string" || !intent.opID || !Array.isArray(intent.targets)) {
+          await removePendingIntentByKey(key)
+          result.unreadable++
+          continue
+        }
+        let existing
+        try {
+          existing = await ctx.storage.get(`${OP_PREFIX}${intent.opID}`)
+        } catch {
+          warn("storage read failed")
+          continue
+        }
+        if (existing !== undefined && existing !== null) {
+          await removePendingIntentByKey(key)
+          continue
+        }
+        const changed = []
+        let skipReason = null
+        for (const target of intent.targets) {
+          if (!target || typeof target.path !== "string") {
+            skipReason =
+              target && typeof target.skip === "string" && SKIP_REASONS.has(target.skip) ? target.skip : "unreadable"
+            break
+          }
+          const resolved = resolveTarget(realRoot, target.path)
+          if (resolved.reason) {
+            skipReason = resolved.reason
+            break
+          }
+          const before = typeof target.before === "string" ? target.before : null
+          const snapshot = readSnapshot(resolved.full, snapshotLimit(maxFileBytes, { before, after: null }))
+          if (snapshot.reason) {
+            skipReason = snapshot.reason
+            break
+          }
+          if (before !== snapshot.text) {
+            changed.push({
+              path: resolved.path,
+              before,
+              after: snapshot.text,
+              modeBefore: validMode(target.modeBefore),
+            })
+          }
+        }
+        if (skipReason) {
+          await recordSkipLocked(skipReason)
+          await removePendingIntentByKey(key)
+          result.skipped++
+          continue
+        }
+        if (changed.length === 0) {
+          await removePendingIntentByKey(key)
+          continue
+        }
+        const op = {
+          id: intent.opID,
+          sessionID: typeof intent.sessionID === "string" ? intent.sessionID : "unknown",
+          agent: typeof intent.agent === "string" ? intent.agent : "unknown",
+          tool: typeof intent.tool === "string" ? intent.tool : "write",
+          outcome: "applied",
+          createdAt: typeof intent.createdAt === "string" ? intent.createdAt : new Date().toISOString(),
+          files: changed.map((item) => ({
+            path: item.path,
+            existedBefore: item.before !== null,
+            existsAfter: item.after !== null,
+            before: item.before,
+            after: item.after,
+            ...(item.before !== null && item.modeBefore !== undefined ? { modeBefore: item.modeBefore } : {}),
+            fate: "applied",
+          })),
+        }
+        const saved = await persistOpLocked(op)
+        if (saved) {
+          await removePendingIntentByKey(key)
+          console.warn(`[x2-change-journal] recovered unfinished operation ${op.id} after crash`)
+          result.restored++
+        } else {
+          result.pendingSave = true
+          console.warn("[x2-change-journal] journal entry not saved; will reconcile on next access")
+        }
+      }
+      if (result.pendingSave) {
+        result.note = null
+      } else if (result.restored > 0) {
+        result.note = `unfinished operation intent reconciled in journal; files were not changed; no automatic undo (${result.restored} operation(s))`
+      } else if (result.skipped > 0) {
+        result.note = `unfinished operation intent skipped; files were not changed (${result.skipped} intent(s)); see last skip`
+      } else if (result.unreadable > 0) {
+        result.note = "unfinished operation intent unreadable (pending); state not changed"
+      } else {
+        result.note = null
+      }
+      if (result.note && !txWroteRecovery) {
+        const meta = await readMetaLocked()
+        await writeMetaLocked({ ...meta, lastRecovery: { note: result.note } })
+      }
+      return result
+    }
+
     /** @returns {Promise<RecoveryInfo | null>} */
     const recoverWithSoftFailure = async () => {
       try {
-        return await recoverTxLocked()
+        const tx = await recoverTxLocked()
+        const txWroteRecovery = Boolean(tx && (tx.note || (tx.opID && !tx.pendingSave)))
+        const pending = await recoverPendingLocked(txWroteRecovery)
+        if (tx?.opID || tx?.note) return tx
+        if (pending.pendingSave) {
+          return { opID: null, applied: 0, reverted: 0, unknown: 0, asRecorded: false, pendingSave: true }
+        }
+        if (pending.note) {
+          return { opID: null, applied: 0, reverted: 0, unknown: 0, asRecorded: false, note: pending.note }
+        }
+        return null
       } catch {
         warn("recovery failed")
         return null
@@ -727,22 +1347,29 @@ export default {
       }
     }
 
+    /** @param {object} op @returns {Promise<boolean>} */
     const persistOpLocked = async (op) => {
       try {
         const existing = await scanOpsLocked()
-        let evicted = 0
-        while (existing.length >= maxOperations) {
-          const oldest = existing.shift()
-          await ctx.storage.remove(`${OP_PREFIX}${oldest.id}`)
-          evicted++
-        }
         await ctx.storage.set(`${OP_PREFIX}${op.id}`, op)
+        let evicted = 0
+        const excess = Math.max(0, existing.length + 1 - maxOperations)
+        for (let i = 0; i < excess; i++) {
+          try {
+            await ctx.storage.remove(`${OP_PREFIX}${existing[i].id}`)
+            evicted++
+          } catch {
+            warn("operation eviction failed")
+          }
+        }
         if (evicted > 0) {
           const meta = await readMetaLocked()
           await ctx.storage.set(META_KEY, { ...meta, evicted: meta.evicted + evicted })
         }
+        return true
       } catch {
         warn("storage write failed")
+        return false
       }
     }
 
@@ -776,40 +1403,34 @@ export default {
     })
 
     /** @returns {Promise<RecoveryInfo | null>} */
+    const unreadableTxLocked = async () => {
+      const note = "unfinished revert intent unreadable (tx); state not changed"
+      console.warn(`[x2-change-journal] ${note}`)
+      await removeTxLocked()
+      const meta = await readMetaLocked()
+      await writeMetaLocked({ ...meta, lastRecovery: { note } })
+      return { opID: null, applied: 0, reverted: 0, unknown: 0, asRecorded: false, note }
+    }
+
+    /** @returns {Promise<RecoveryInfo | null>} */
     const recoverTxLocked = async () => {
-      let tx
+      let raw
       try {
-        tx = await ctx.storage.get(TX_KEY)
+        raw = await ctx.storage.get(TX_KEY)
       } catch {
         warn("storage read failed")
         return null
       }
-      if (tx === undefined || tx === null) return null
-      const invalid =
-        !tx ||
-        typeof tx !== "object" ||
-        typeof tx.opID !== "string" ||
-        !Array.isArray(tx.selected) ||
-        !tx.op ||
-        typeof tx.op !== "object" ||
-        !Array.isArray(tx.op.files)
-      if (invalid) {
-        const note = "unfinished revert intent unreadable; state not changed"
-        console.warn(`[x2-change-journal] ${note}`)
-        await removeTxLocked()
-        const meta = await readMetaLocked()
-        await writeMetaLocked({ ...meta, lastRecovery: { note } })
-        return { opID: null, applied: 0, reverted: 0, unknown: 0, asRecorded: false, note }
-      }
+      if (raw === undefined || raw === null) return null
+      const tx = parseTx(raw)
+      if (!tx) return await unreadableTxLocked()
 
       const current = await ctx.storage.get(`${OP_PREFIX}${tx.opID}`)
-      const restored = !current || typeof current !== "object" || !Array.isArray(current.files)
-      const op = restored
-        ? { ...structuredClone(tx.op), id: tx.opID, restoredByRecovery: true }
-        : structuredClone(current)
+      const { op, restored } = mergeOpWithTx(current, tx.op, tx.opID, tx.startedAt)
       const files = op.files
-      const selectedSet = new Set(tx.selected)
-      const allSelectedApplied = tx.op.files
+      if (files.length === 0) return await unreadableTxLocked()
+      const selectedSet = new Set(tx.selected.length > 0 ? tx.selected : files.map((item) => item.path))
+      const allSelectedApplied = files
         .filter((item) => selectedSet.has(item.path))
         .every((item) => item.fate === "applied")
       let asRecorded = false
@@ -866,12 +1487,14 @@ export default {
       await writeMetaLocked(nextMeta)
     }
 
+    /** @param {object} op @returns {Promise<boolean>} */
     const persistOp = async (op) => {
       try {
-        await withJournalLock(() => persistOpLocked(op))
+        return await withJournalLock(() => persistOpLocked(op))
       } catch (error) {
         if (error instanceof JournalLockError) reportLockUnavailable()
         else warn("storage write failed")
+        return false
       }
     }
 
@@ -895,6 +1518,9 @@ export default {
       const recoveryLines = []
       if (lastRecovery?.note) {
         recoveryLines.push(`last recovery: ${lastRecovery.note}`)
+        if (String(lastRecovery.note).startsWith("unfinished operation intent reconciled in journal")) {
+          recoveryLines.push("  next: /x2-changes all:true")
+        }
       } else if (lastRecovery?.opID && shown.some((op) => op.id === lastRecovery.opID)) {
         const op = shown.find((item) => item.id === lastRecovery.opID)
         const counts = countFates(op.files)
@@ -1093,7 +1719,7 @@ export default {
         let mode
         if (item.existsAfter) {
           try {
-            mode = statSync(resolved.full).mode
+            mode = statSync(resolved.full).mode & 0o777
           } catch {
             errors.push(`${item.path}: changed externally (unreadable)`)
             continue
@@ -1116,172 +1742,17 @@ export default {
         return `revert failed ${id}:\n  journal intent write failed; no files changed\n  next: check journal storage (disk space/permissions), then ${retryCommand}`
       }
 
-      const originalFates = op.files.map((item) => item.fate)
-      const restoreFates = () => {
-        op.files.forEach((item, i) => {
-          item.fate = originalFates[i]
-        })
-      }
-      const fatesChanged = () => op.files.some((item, i) => item.fate !== originalFates[i])
-      const selectedFates = () => ({
-        remainingApplied: selected.filter((item) => item.fate === "applied").map((item) => item.path),
-        reverted: selected.filter((item) => item.fate === "reverted").map((item) => item.path),
-        unknown: selected.filter((item) => item.fate === "unknown").map((item) => item.path),
-      })
-
-      const conflicts = []
-      for (const action of actions) {
-        const resolved = resolveTarget(realRoot, action.item.path)
-        if (resolved.reason) {
-          action.item.fate = "unknown"
-          conflicts.push({ path: action.item.path, category: "changed externally", cause: resolved.reason })
-          continue
-        }
-        const snapshot = readSnapshot(resolved.full, snapshotLimit(maxFileBytes, action.item))
-        const conflict = checkAfterState(snapshot, action.item)
-        if (conflict) {
-          action.item.fate = classifyRevertFate(snapshot, action.item)
-          conflicts.push({ path: action.item.path, ...conflict })
-        }
-      }
-      if (conflicts.length > 0) {
-        let saved = false
-        const changed = fatesChanged()
-        if (changed) saved = await saveOpLocked(op)
-        if (saved) {
-          await removeTxLocked()
-          await reconcileLastRecoveryLocked(op)
-        } else if (!changed) {
-          await removeTxLocked()
-        } else {
-          restoreFates()
-        }
-        return formatRevertFailure({
-          id,
-          retryCommand,
-          failed: conflicts,
-          rolledBack: [],
-          unchanged: [],
-          rollbackFailed: [],
-          notes,
-          ...selectedFates(),
-          journalUnsaved: changed && !saved,
-        })
-      }
-
-      const attempted = []
-      let failed = []
-      for (const action of actions) {
-        const snapshot = readSnapshot(action.full, snapshotLimit(maxFileBytes, action.item))
-        const conflict = checkAfterState(snapshot, action.item)
-        if (conflict) {
-          failed = [{ path: action.item.path, ...conflict }]
-          action.item.fate = classifyRevertFate(snapshot, action.item)
-          break
-        }
-        attempted.push(action)
-        const error = applyFileState(
-          action,
-          action.item.existedBefore,
-          action.item.before,
-          action.item.existedBefore ? validMode(action.item.modeBefore) : undefined,
-        )
-        if (error) {
-          failed = [{ path: action.item.path, ...error }]
-          break
-        }
-      }
-
-      if (failed.length === 0) {
-        for (const action of actions) action.item.fate = "reverted"
-        const saved = await saveOpLocked(op)
-        if (saved) {
-          await removeTxLocked()
-          await reconcileLastRecoveryLocked(op)
-        } else {
-          restoreFates()
-        }
-        return [
-          `reverted ${id}:`,
-          ...actions.map((action) => `  ${action.item.existedBefore ? "restored" : "deleted"} ${action.item.path}`),
-          ...notes.map((line) => `  ${line}`),
-          ...(saved
-            ? []
-            : ["  warning: journal entry not saved; files were reverted, journal will be reconciled on next access"]),
-        ].join("\n")
-      }
-
-      const compensation = new Map()
-      for (let i = attempted.length - 1; i >= 0; i--) {
-        const action = attempted[i]
-        const limit = snapshotLimit(maxFileBytes, action.item)
-        const current = readSnapshot(action.full, limit)
-        const decision = classifyCompensation(current, action.item)
-        if (decision === "unchanged") {
-          compensation.set(i, { kind: "unchanged" })
-          continue
-        }
-        if (decision === "changed externally") {
-          action.item.fate = "unknown"
-          compensation.set(i, {
-            kind: "rollbackFailed",
-            failure: {
-              category: "changed externally",
-              cause: checkAfterState(current, action.item)?.cause ?? "content changed",
-            },
-          })
-          continue
-        }
-        const error = applyFileState(action, action.item.existsAfter, action.item.after, action.mode)
-        const confirmed = classifyRevertFate(readSnapshot(action.full, limit), action.item)
-        if (confirmed === "applied") {
-          compensation.set(i, error ? { kind: "rollbackFailed", failure: error } : { kind: "rolledBack" })
-        } else if (confirmed === "reverted") {
-          action.item.fate = "reverted"
-          compensation.set(i, {
-            kind: "rollbackFailed",
-            failure: error ?? { category: "state unknown", cause: "state mismatch" },
-          })
-        } else {
-          action.item.fate = "unknown"
-          compensation.set(i, {
-            kind: "rollbackFailed",
-            failure: { category: "state unknown", cause: "state mismatch" },
-          })
-        }
-      }
-
-      const rolledBack = []
-      const unchanged = []
-      const rollbackFailed = []
-      for (let i = 0; i < actions.length; i++) {
-        const entry = compensation.get(i) ?? { kind: "unchanged" }
-        const file = actions[i].item.path
-        if (entry.kind === "rolledBack") rolledBack.push(file)
-        else if (entry.kind === "unchanged") unchanged.push(file)
-        else rollbackFailed.push({ path: file, ...entry.failure })
-      }
-      const changed = fatesChanged()
-      let saved = false
-      if (changed) saved = await saveOpLocked(op)
-      if (saved) {
-        await removeTxLocked()
-        await reconcileLastRecoveryLocked(op)
-      } else if (!changed) {
-        await removeTxLocked()
-      } else {
-        restoreFates()
-      }
-      return formatRevertFailure({
+      return executeRevertSteps({
         id,
         retryCommand,
-        failed,
-        rolledBack,
-        unchanged,
-        rollbackFailed,
+        actions,
+        op,
+        originalFates: op.files.map((item) => item.fate),
         notes,
-        ...selectedFates(),
-        journalUnsaved: changed && !saved,
+        selected,
+        maxFileBytes,
+        realRoot,
+        storage: { saveOpLocked, removeTxLocked, reconcileLastRecoveryLocked },
       })
     }
 
@@ -1333,21 +1804,40 @@ export default {
           skip: before.reason,
         }
       })
-      pending.set(event.id, {
-        tool: event.tool,
+      const opID = nextID()
+      const createdAt = new Date(now).toISOString()
+      const intent = {
+        eventID: event.id,
+        opID,
+        pid: process.pid,
+        token: pendingToken,
         sessionID: event.sessionID,
         agent: event.agent,
+        tool: event.tool,
         at: now,
-        createdAt: new Date(now).toISOString(),
-        targets: snapshot,
-      })
+        createdAt,
+        targets: snapshot.map((target) => ({
+          path: target.path,
+          before: target.before,
+          ...(target.modeBefore === undefined ? {} : { modeBefore: target.modeBefore }),
+          ...(target.skip === undefined ? {} : { skip: target.skip }),
+        })),
+      }
+      pending.set(event.id, { ...intent, targets: snapshot })
+      try {
+        await ctx.storage.set(pendingIntentPath(event.id), intent)
+      } catch {
+        warn("pending intent write failed")
+      }
     }
 
     const onAfter = async (event) => {
       const entry = pending.get(event.id)
-      if (!entry) return
       pending.delete(event.id)
-      if (Date.now() - entry.at > PENDING_TTL_MS) return
+      if (!entry || Date.now() - entry.at > PENDING_TTL_MS) {
+        await removePendingIntent(event.id)
+        return
+      }
       const skip = entry.targets.find((target) => target.skip)?.skip
       for (const target of entry.targets) {
         if (target.skip) continue
@@ -1357,12 +1847,16 @@ export default {
       }
       if (skip || entry.targets.some((target) => target.skip)) {
         await recordSkip(skip ?? entry.targets.find((target) => target.skip).skip)
+        await removePendingIntent(event.id)
         return
       }
       const changed = entry.targets.filter((target) => target.before !== target.after)
-      if (changed.length === 0) return
-      await persistOp({
-        id: nextID(),
+      if (changed.length === 0) {
+        await removePendingIntent(event.id)
+        return
+      }
+      const saved = await persistOp({
+        id: entry.opID,
         sessionID: entry.sessionID,
         agent: entry.agent,
         tool: entry.tool,
@@ -1381,6 +1875,7 @@ export default {
           }
         }),
       })
+      if (saved) await removePendingIntent(event.id)
     }
 
     const beforeRegistration = await ctx.tool.hook("execute.before", onBefore)

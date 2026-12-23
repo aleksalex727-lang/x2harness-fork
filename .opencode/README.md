@@ -24,10 +24,21 @@
 
 Журнал снимает before/after только для обычных UTF-8-файлов внутри workspace (без NUL, ≤ `maxFileBytes`),
 симлинки, бинарники, файлы вне workspace, слишком большие и нечитаемые (`unreadable`) файлы не
-журналируются (fail-open, `skipped`, `last skip`), при переполнении `maxOperations` старейшая запись
-эвиктится (`evicted`); содержимое файлов не печатается в логи. Для существовавших файлов сохраняется
+журналируются (fail-open, `skipped`, `last skip`); содержимое файлов не печатается в логи. На
+`execute.before` без захвата lock пишется `pending`-намерение `x2-change-journal:pending:<event.id>`
+с заранее выделенным `opID`, `pid`/`token` и before-снимками; `execute.after` сохраняет `op` и
+только после этого удаляет намерение. При крахе recovery сверяет заброшенное намерение с диском
+(проверка живого pid/token/TTL, skip-обработка) и записывает реально изменённые файлы под тем же
+`opID` без изменения ФС; в списке — `last recovery: unfinished operation intent ...`, при
+восстановлении ≥1 операции ещё `  next: /x2-changes all:true`, по операции — stderr-warn. При
+переполнении `maxOperations` эвикция выполняется **после** успешного сохранения новой записи
+(сбой эвикции — `operation eviction failed`, `evicted` растёт только по успешным удалениям).
+Для существовавших файлов сохраняется
 `modeBefore` (`mode & 0o777`) и восстанавливается при успешном откате (включая удалённые); старые
-записи без поля и нечисловое значение откатываются с режимом по умолчанию. Откат выполняет **только
+записи без поля и нечисловое значение откатываются с режимом по умолчанию. Preflight снимает базовый
+режим `action.mode = statSync(...).mode & 0o777` (текущий режим принимается, даже если он отличается
+от `modeBefore` до команды); CAS-проход, per-step CAS и компенсация сверяют режим только в окне
+`/x2-undo`, при расхождении — причина `mode changed`. Откат выполняет **только
 пользователь** командой `/x2-undo <id> [file] [--all] [--delete]`
 (пути с пробелами — в кавычках), только для операций текущей сессии; у агента нет инструмента отката.
 Откат файла запрещён при более поздней `applied`-операции по тому же пути, при расхождении текущего
@@ -35,8 +46,10 @@
 файлами; preflight всех выбранных файлов проходит до любых изменений ФС. Перед первой мутацией пишется
 намерение `tx` и выполняется CAS-проход по всем выбранным файлам, перед каждым шагом — повторный CAS;
 внешняя правка останавливает откат, компенсирует уже попытанные файлы и печатает
-`failed: <path>: changed externally (<cause>)` с закрытым словарём причин (`content changed`,
-`unexpectedly missing/present`, `unreadable`, `too large`, `binary`, `symlink`, `outside workspace`).
+`failed: <path>: changed externally (<cause>)` с закрытым словарём из 9 причин (`content changed`,
+`unexpectedly missing/present`, `unreadable`, `too large`, `binary`, `symlink`, `outside workspace`,
+`mode changed`); при компенсационном `mode changed` с содержимым `before` выводится отдельная
+`next: <path>: mode changed externally ...` (судьба `unknown`, автоповтор не предлагается).
 Откат транзакционен в пределах команды (не более одного `saveOp`): при сбое применения уже затронутые
 файлы возвращаются в состояние `after`/отсутствие (с сохранением режима доступа), судьбы не меняются и
 выводится `revert failed <id>:` с `failed:`, `rolled back:`, `unchanged:` (`no files changed` при 0
@@ -53,15 +66,23 @@
 состояние с `warning: journal may be stale (...; recovery deferred)`. Recovery по `tx` при старте или
 доступном lock сверяет судьбы с диском без изменения ФС, показывает `last recovery: ...; files were
 not changed; no automatic undo` с фактическим `next:`, пометками `(recovered now)`/`(as recorded)` и
-`(restored by recovery)` у операции; очищается после отката операции. При недоступном lock
+`(restored by recovery)` у операции; очищается после отката операции. Разбор `tx` толерантен:
+недостающие/повреждённые поля `op` и `files` восстанавливаются из `tx.op` с пометкой
+`(restored by recovery)`, при полной непригодности данных — прежняя note-строка
+`unfinished revert intent unreadable (tx); state not changed` без изменения ФС. При недоступном lock
 `persistOp`/`recordSkip` fail-open с stderr-warn и счётчиком `unrecorded: N (journal lock
 unavailable; operations/skip not recorded)` в списке (до рестарта процесса).
-Остаточные границы: `persistOp`/эвикция не crash-recoverable, `unrecorded` живёт до рестарта, lock не
-гарантирован на сетевых ФС и при переиспользовании PID, внешний `chmod` без смены содержимого не
-обнаруживается, per-step гонка и внешняя правка в компенсации не инъектируются тестом, битый `tx` не
-восстанавливается по содержимому, `modeBefore` не хранит владельца/ACL/xattr/special bits, при
-`enabled=false` lock/recovery/`unrecorded` не работают. Вывод команд идёт через
-`ctx.session.synthetic(..., resume:false)`, не будя модель.
+Остаточные границы: `unrecorded` живёт до рестарта, lock и `pending`-намерение не гарантированы на
+сетевых ФС и при переиспользовании PID, `modeBefore` хранит только `mode & 0o777` (без владельца,
+ACL, xattr, special bits; внешний `chmod` до preflight не считается расхождением, а в окне
+`execute.before..execute.after` режим не сверяется; для legacy без `modeBefore` режим `before` в
+компенсации не проверяется), CAS-проход до первой мутации и ENOENT-ретрай lock не имеют
+детерминированного теста инъекции, при крахе после записи ФС `pending`-recovery сохраняет
+`outcome: "applied"`, а при сбое `storage.set` на `execute.before` намерение не пишется,
+при `enabled=false` lock/recovery/`pending`/`unrecorded` не работают (старые `pending` могут
+восстановиться после повторного включения в пределах TTL/liveness), реакция на реальный новый
+upstream-тег не проверялась. Вывод команд идёт через `ctx.session.synthetic(..., resume:false)`,
+не будя модель.
 
 Безопасные дефолты не меняют поведение текущих сессий (кроме добавления локального tool `code_search`);
 включай нужные механики в изолированном контуре (`opencode-x2harness`) через env или опции плагина.
