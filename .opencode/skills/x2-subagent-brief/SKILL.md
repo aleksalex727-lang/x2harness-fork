@@ -7,9 +7,9 @@ description: "Use when launching subagents under X2Harness summary-only reports:
 
 Плагин `x2-summary-subagents` (включается `X2_SUMMARY_SUBAGENTS=1` или опцией `enabled: true`) перехватывает
 отчёт субагента `<background-result kind="subagent" state="completed">` в контексте родителя и заменяет
-его тело сжатым текстом; атрибуты `sessionID/state/description` сохраняются. Короткие отчёты
-(≤ `thresholdChars`, дефолт 1500) не трогаются; error/cancelled не трогаются; при сбое суммаризации
-остаётся исходный отчёт.
+его тело сжатым текстом; атрибуты `sessionID/state/description` сохраняются. Отчёты короче
+`thresholdChars` (строго `<`, дефолт 1500) не трогаются; ровно `thresholdChars` уже суммаризируется;
+error/cancelled не трогаются; при сбое суммаризации остаётся исходный отчёт.
 
 ## Что это значит для брифа
 - Финальный ответ субагента — то, что попадёт в суммаризацию: вынеси в начало итог, файлы/строки,

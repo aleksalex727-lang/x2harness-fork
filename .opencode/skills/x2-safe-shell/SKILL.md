@@ -21,7 +21,9 @@ root read-only, workspace rw, `/tmp` tmpfs, сеть заблокирована 
 По умолчанию `mode=off`. Если `bwrap` недоступен — fail-closed (команда не выполняется, exit 126).
 
 Полезно помнить:
-- запись возможна только в workspace и `extraWritable`; `$HOME`, `/etc`, `/usr` — read-only;
+- запись возможна в workspace и `extraWritable`, а также в `/tmp` (tmpfs writable); `$HOME`, `/etc`, `/usr` — read-only, но читаемы;
+- `--ro-bind / /` даёт read-доступ ко всему хосту, включая `$HOME` и секреты пользователя; env не очищается — песочница не является границей конфиденциальности секретов;
+- `workspace=/` отклоняется fail-closed (exit 126), root read-write не монтируется;
 - локальный Ollama и сеть из sandbox недоступны, пока не включён `allowNetwork`;
 - `shell.create.before` — best-effort (Code Mode/не все пути); реальная граница — внешний контейнер/core-патч;
 - не пытайся обойти отказ (`exit 126`, `ask`) — сузь команду или попроси владельца изменить опции/режим.

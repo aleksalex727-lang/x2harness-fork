@@ -16,13 +16,15 @@
 
 | Плагин | Механика | Дефолт | Включение (слои: дефолт → env → `ctx.options`) |
 |---|---|---|---|
-| `plugins/x2-approvals.ts` | approvals-триада `suggest / auto-edit / full-auto` через `permission.evaluate` | `inherit` (no-op) | `X2_APPROVALS_MODE=<mode>`; опции `mode`, `agents`, `workspace`, `gatedActions`, `protectedResources` |
-| `plugins/x2-sandbox.ts` | shell в `bwrap` (ro-root, rw-workspace, tmpfs `/tmp`, сеть off, fail-closed без bwrap) | `off` | `X2_SANDBOX_MODE=bwrap`; опции `mode`, `bwrapPath`, `allowNetwork`, `workspace`, `extraWritable`, `tmpfs` |
-| `plugins/x2-code-search.ts` | tool `code_search` на Ollama `bge-m3` (loopback-only, индекс в `ctx.storage`) | включён | `X2_CODE_SEARCH_DISABLED=1` выключает; опции `ollamaURL`, `model`, `root`, `chunkLines`, `chunkChars`, `overlapLines`, `maxFileBytes`, `excludeDirs`, `excludeFiles` |
-| `plugins/x2-summary-subagents.ts` | summary-only отчёты `<background-result kind="subagent">` через `session.hook("context")` | выключен | `X2_SUMMARY_SUBAGENTS=1`; опции `enabled`, `thresholdChars`, `maxSummaryChars`, `model`, `prompt` |
+| `plugins/x2-approvals.ts` | approvals-триада `suggest / auto-edit / full-auto` через `permission.evaluate` | `inherit` (no-op) | `X2_APPROVALS_MODE=<mode>`; опции `mode`, `agents` (включая `"inherit"`), `workspace`, `gatedActions`, `protectedResources` |
+| `plugins/x2-sandbox.ts` | shell в `bwrap` (ro-root, rw-workspace, tmpfs `/tmp`, сеть off, fail-closed без bwrap) | `off` | `X2_SANDBOX_MODE=bwrap`; опции `mode`, `bwrapPath`, `allowNetwork`, `workspace`, `extraWritable`, `tmpfs` (булевы — только boolean, `workspace=/` отклоняется fail-closed) |
+| `plugins/x2-code-search.ts` | tool `code_search` на Ollama `bge-m3` (loopback-only, индекс в `ctx.storage`) | включён | `X2_CODE_SEARCH_DISABLED=1` выключает (если `options.enabled` не задан явно); опции `enabled`, `ollamaURL`, `model`, `root`, `chunkLines`, `chunkChars`, `overlapLines`, `maxFileBytes`, `batchSize`, `timeoutMs`, `excludeDirs`, `excludeFiles` |
+| `plugins/x2-summary-subagents.ts` | summary-only отчёты `<background-result kind="subagent">` через `session.hook("context")` | выключен | `X2_SUMMARY_SUBAGENTS=1`; опции `enabled` (строго boolean), `thresholdChars`, `maxSummaryChars`, `cacheEntries`, `model`, `prompt` |
 
-Безопасные дефолты не меняют поведение текущих сессий; включай нужные механики в изолированном контуре
-(`opencode-x2harness`) через env или опции плагина. Спеки — `03_specs/{approvals,sandbox,code-search,summary-only-subagents}.spec.md`,
+Безопасные дефолты не меняют поведение текущих сессий (кроме добавления локального tool `code_search`);
+включай нужные механики в изолированном контуре (`opencode-x2harness`) через env или опции плагина.
+Слои опций: дефолт → env → `ctx.options`; строковые значения для boolean-опций не включают режим.
+Спеки — `03_specs/{approvals,sandbox,code-search,summary-only-subagents}.spec.md`,
 acceptance tests — `node --test 03_specs/acceptance/*.test.mjs` (включая live-загрузку в стоковый `opencode 2.6.7`).
 
 Skills: `skills/x2-safe-shell/`, `skills/x2-code-search/`, `skills/x2-subagent-brief/`.

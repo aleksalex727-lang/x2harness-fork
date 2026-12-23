@@ -68,10 +68,12 @@ export default {
     if (mode !== "bwrap") return
 
     const workspace = path.resolve(String(options.workspace ?? ctx.location?.directory ?? process.cwd()))
+    const workspaceIsRoot = workspace === path.parse(workspace).root
     const bwrapName = String(options.bwrapPath ?? process.env.X2_BWRAP_PATH ?? "bwrap")
     const allowNetwork =
       typeof options.allowNetwork === "boolean" ? options.allowNetwork : process.env.X2_SANDBOX_NETWORK === "1"
-    const tmpfs = options.tmpfs === undefined ? true : Boolean(options.tmpfs)
+    // Булевы опции принимают только boolean; строковые значения игнорируются (не Boolean("false")).
+    const tmpfs = typeof options.tmpfs === "boolean" ? options.tmpfs : true
     const extraWritable = (Array.isArray(options.extraWritable) ? options.extraWritable : []).map((entry) =>
       path.resolve(workspace, String(entry)),
     )
@@ -79,8 +81,10 @@ export default {
 
     const before = (event) => {
       if (!event || typeof event.command !== "string") return
-      if (!bwrap) {
-        const reason = `x2-sandbox: bwrap not found (${bwrapName}); refusing to run command unsandboxed`
+      if (workspaceIsRoot || !bwrap) {
+        const reason = workspaceIsRoot
+          ? `x2-sandbox: refusing to sandbox workspace "${workspace}" (would mount root read-write)`
+          : `x2-sandbox: bwrap not found (${bwrapName}); refusing to run command unsandboxed`
         event.command = `printf '%s\\n' ${shQuote(reason)} >&2; exit 126`
         return
       }

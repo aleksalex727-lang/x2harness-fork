@@ -6,8 +6,8 @@ import path from "node:path"
 
 const DEFAULTS = {
   enabled: true,
-  ollamaURL: process.env.OLLAMA_URL ?? "http://127.0.0.1:11434",
-  model: process.env.X2_EMBED_MODEL ?? "bge-m3",
+  ollamaURL: "http://127.0.0.1:11434",
+  model: "bge-m3",
   chunkLines: 40,
   chunkChars: 1200,
   overlapLines: 4,
@@ -64,6 +64,19 @@ function matchesAny(patterns, candidates) {
     }
   })
   return candidates.some((candidate) => regexes.some((regex) => regex && regex.test(candidate)))
+}
+
+// Числовые опции: целые > 0; overlapLines допускает 0, но должен быть меньше chunkLines.
+function validateOption(options, name, { allowZero = false, lessThan } = {}) {
+  const value = options[name]
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < (allowZero ? 0 : 1) ||
+    (lessThan !== undefined && value >= options[lessThan])
+  ) {
+    throw new Error(`x2-code-search: option ${name} must be an integer ${allowZero ? ">= 0" : "> 0"}${lessThan ? ` and < ${lessThan}` : ""}`)
+  }
 }
 
 function validateOllamaURL(raw) {
@@ -200,39 +213,44 @@ async function requestEmbedding(texts, options, signal) {
     if (signal.aborted) controller.abort(signal.reason)
     else signal.addEventListener("abort", onAbort, { once: true })
   }
-  let response
+  // Таймаут и внешний abort действуют до окончания чтения тела ответа, а не только до fetch.
   try {
-    response = await fetch(`${base}/api/embed`, {
+    const response = await fetch(`${base}/api/embed`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: options.model, input: texts }),
+      redirect: "error",
       signal: controller.signal,
     })
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "")
+      throw new Error(
+        `x2-code-search: Ollama /api/embed returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+      )
+    }
+    let body
+    try {
+      body = await response.json()
+    } catch (error) {
+      if (controller.signal.aborted) throw error
+      throw new Error(`x2-code-search: Ollama returned invalid JSON (${error?.message ?? error})`)
+    }
+    const vectors = body?.embeddings
+    if (!Array.isArray(vectors) || vectors.length !== texts.length || !vectors.every((v) => Array.isArray(v))) {
+      throw new Error("x2-code-search: Ollama /api/embed returned unexpected embeddings shape")
+    }
+    return vectors.map((vector) => normalizeVector(vector.map(Number)))
   } catch (error) {
-    throw new Error(
-      `x2-code-search: Ollama embed request failed at ${base}/api/embed (${error?.message ?? error})`,
-    )
+    if (controller.signal.aborted || error?.name === "AbortError") {
+      throw new Error(`x2-code-search: Ollama embed request timed out or was aborted at ${base}/api/embed`)
+    }
+    const message = error?.message ?? String(error)
+    if (message.startsWith("x2-code-search:")) throw error
+    throw new Error(`x2-code-search: Ollama embed request failed at ${base}/api/embed (${message})`)
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener("abort", onAbort)
   }
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "")
-    throw new Error(
-      `x2-code-search: Ollama /api/embed returned HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
-    )
-  }
-  let body
-  try {
-    body = await response.json()
-  } catch (error) {
-    throw new Error(`x2-code-search: Ollama returned invalid JSON (${error?.message ?? error})`)
-  }
-  const vectors = body?.embeddings
-  if (!Array.isArray(vectors) || vectors.length !== texts.length || !vectors.every((v) => Array.isArray(v))) {
-    throw new Error("x2-code-search: Ollama /api/embed returned unexpected embeddings shape")
-  }
-  return vectors.map((vector) => normalizeVector(vector.map(Number)))
 }
 
 async function embedAll(texts, options, signal) {
@@ -249,16 +267,28 @@ export default {
   id: "x2harness.code-search",
   async setup(ctx) {
     const rawOptions = ctx.options && typeof ctx.options === "object" ? ctx.options : {}
-    const options = {
+    const defaults = {
       ...DEFAULTS,
+      // Слои: дефолт → env (читается на setup) → ctx.options.
+      ollamaURL: process.env.OLLAMA_URL ?? DEFAULTS.ollamaURL,
+      model: process.env.X2_EMBED_MODEL ?? DEFAULTS.model,
+    }
+    const options = {
+      ...defaults,
       ...rawOptions,
       excludeDirs: Array.isArray(rawOptions.excludeDirs) ? rawOptions.excludeDirs.map(String) : DEFAULTS.excludeDirs,
       excludeFiles: Array.isArray(rawOptions.excludeFiles)
         ? rawOptions.excludeFiles.map(String)
         : DEFAULTS.excludeFiles,
     }
+    for (const name of ["chunkLines", "chunkChars", "maxFileBytes", "batchSize", "timeoutMs"]) {
+      validateOption(options, name)
+    }
+    validateOption(options, "overlapLines", { allowZero: true, lessThan: "chunkLines" })
     const enabled =
-      options.enabled !== false && process.env.X2_CODE_SEARCH_DISABLED !== "1" && rawOptions.enabled !== false
+      rawOptions.enabled === undefined
+        ? process.env.X2_CODE_SEARCH_DISABLED !== "1"
+        : rawOptions.enabled === true
     if (!enabled) return
 
     let memoryIndex = undefined
@@ -358,7 +388,7 @@ export default {
       if (typeof input.path === "string" && input.path.trim() !== "") {
         const resolved = path.resolve(root, input.path)
         const relative = path.relative(root, resolved)
-        if (relative.startsWith("..") || path.isAbsolute(relative)) {
+        if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
           throw new Error(`x2-code-search: path escapes workspace: ${input.path}`)
         }
         prefix = relative.split(path.sep).join("/")

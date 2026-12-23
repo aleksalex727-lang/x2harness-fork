@@ -109,7 +109,8 @@ function selectMode(options, event) {
   const agent = event.agent === undefined ? undefined : String(event.agent)
   if (agent && Object.hasOwn(agents, agent)) {
     const agentMode = asMode(agents[agent])
-    if (agentMode && agentMode !== "inherit") mode = agentMode
+    // "inherit" в agents — явный возврат к native поверх глобального режима.
+    if (agentMode) mode = agentMode
   }
   return mode
 }
@@ -134,9 +135,9 @@ export default {
       const protectedHit = matchesProtected(protectedPatterns, resources)
 
       if (mode === "suggest") {
-        if (gated.includes(action) && event.effect === "allow") {
-          event.effect = "ask"
+        if (gated.includes(action) && (event.effect === "allow" || event.effect === "ask")) {
           event.message = `x2-approvals(suggest): confirm ${action}`
+          event.effect = "ask"
         }
         return
       }

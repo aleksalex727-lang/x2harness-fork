@@ -4,6 +4,17 @@
 import { createHash } from "node:crypto"
 
 const REPORT_RE = /<background-result\b([^>]*\bkind="subagent"[^>]*)>([\s\S]*?)<\/background-result>/g
+const CLOSE_TAG_RE = /<\/background-result>/gi
+
+// Лимит кэша по умолчанию: существенное значение вынесено в именованную константу и опцию.
+const DEFAULT_CACHE_ENTRIES = 256
+
+function positiveIntOption(options, name, fallback) {
+  if (options[name] === undefined) return fallback
+  const value = options[name]
+  if (typeof value === "number" && Number.isInteger(value) && value > 0) return value
+  throw new Error(`x2-summary-subagents: option ${name} must be a positive integer`)
+}
 
 const DEFAULT_PROMPT = [
   "Summarize the subagent report below for the parent session.",
@@ -26,14 +37,14 @@ export default {
   id: "x2harness.summary-subagents",
   async setup(ctx) {
     const options = ctx.options && typeof ctx.options === "object" ? ctx.options : {}
+    // Строгие булевы опции: строка "false"/"true" из конфига не включает плагин.
     const enabled =
-      options.enabled === undefined ? process.env.X2_SUMMARY_SUBAGENTS === "1" : Boolean(options.enabled)
+      options.enabled === undefined ? process.env.X2_SUMMARY_SUBAGENTS === "1" : options.enabled === true
     if (!enabled) return
 
-    const thresholdChars =
-      Number.isFinite(options.thresholdChars) && options.thresholdChars > 0 ? Number(options.thresholdChars) : 1500
-    const maxSummaryChars =
-      Number.isFinite(options.maxSummaryChars) && options.maxSummaryChars > 0 ? Number(options.maxSummaryChars) : 1200
+    const thresholdChars = positiveIntOption(options, "thresholdChars", 1500)
+    const maxSummaryChars = positiveIntOption(options, "maxSummaryChars", 1200)
+    const cacheEntries = positiveIntOption(options, "cacheEntries", DEFAULT_CACHE_ENTRIES)
     const instruction =
       typeof options.prompt === "string" && options.prompt.trim() ? options.prompt.trim() : DEFAULT_PROMPT
     const cache = new Map()
@@ -49,10 +60,12 @@ export default {
         const result = await ctx.experimental.generate.text(input)
         let text = typeof result?.text === "string" ? result.text.trim() : ""
         if (!text) throw new Error("empty summary")
+        // Не даём сжатому тексту закрыть synthetic-тег <background-result>.
+        text = text.replace(CLOSE_TAG_RE, "<\\/background-result>")
         if (text.length > maxSummaryChars) {
           text = `${text.slice(0, Math.max(0, maxSummaryChars - 1)).trimEnd()}…`
         }
-        if (cache.size >= 256) {
+        if (cache.size >= cacheEntries) {
           const first = cache.keys().next().value
           if (first !== undefined) cache.delete(first)
         }
