@@ -1,9 +1,23 @@
 // X2Harness: server-side change journal for write/edit/patch with read-only review and user-only undo.
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import {
+  chmodSync,
+  closeSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
+import os from "node:os"
 import path from "node:path"
 
 const OP_PREFIX = "x2-change-journal:op:"
 const META_KEY = "x2-change-journal:meta"
+const TX_KEY = "x2-change-journal:tx"
 const WATCHED = new Set(["write", "edit", "patch"])
 const SCAN_LIMIT = 100
 const PENDING_MAX = 64
@@ -162,10 +176,15 @@ function readSnapshot(full, maxFileBytes) {
   if (buffer.length > maxFileBytes) return { reason: "too large" }
   if (buffer.includes(0)) return { reason: "binary" }
   try {
-    return { text: new TextDecoder("utf-8", { fatal: true }).decode(buffer) }
+    return { text: new TextDecoder("utf-8", { fatal: true }).decode(buffer), mode: stat.mode & 0o777 }
   } catch {
     return { reason: "binary" }
   }
+}
+
+/** @param {unknown} value @returns {number | undefined} */
+function validMode(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 0o777 ? value : undefined
 }
 
 function compactDiff(beforeLines, afterLines, limit) {
@@ -201,6 +220,42 @@ export function sanitizeFsError(error) {
 }
 
 /**
+ * @param {string} root
+ * @param {string} [dir]
+ * @param {string | number} [uid]
+ * @returns {string}
+ */
+export function journalLockPath(root, dir, uid) {
+  const hash = createHash("sha256").update(String(root)).digest("hex").slice(0, 16)
+  return path.join(dir ?? os.tmpdir(), `x2-change-journal-${hash}-${String(uid ?? process.getuid?.() ?? "na")}.lock`)
+}
+
+class JournalLockError extends Error {
+  /** @param {"busy" | "failed"} kind @param {unknown} [cause] */
+  constructor(kind, cause) {
+    super(kind === "busy" ? "journal busy" : "journal lock failed")
+    this.name = "JournalLockError"
+    /** @type {"busy" | "failed"} */
+    this.kind = kind
+    /** @type {unknown} */
+    this.cause = cause
+  }
+}
+
+function lockBusyMessage() {
+  return "journal busy: another process is modifying the change journal; no files changed; retry"
+}
+
+function lockFailedMessage(cause) {
+  const reason = sanitizeFsError(cause)
+  const next =
+    reason === "permission denied"
+      ? "  next: check lock directory permissions, then retry"
+      : "  next: check lock directory availability and server log, then retry"
+  return [`journal lock failed: ${reason}; no files changed`, next].join("\n")
+}
+
+/**
  * @param {{ text: string | null } | { reason: string }} snapshot
  * @param {{ existedBefore: boolean; before: string | null; existsAfter: boolean; after: string | null }} item
  * @returns {"applied" | "reverted" | "unknown"}
@@ -211,6 +266,32 @@ export function classifyRevertFate(snapshot, item) {
     if (snapshot.text === (item.existedBefore ? item.before : null)) return "reverted"
   }
   return "unknown"
+}
+
+/**
+ * @param {{ text: string | null } | { reason: string }} snapshot
+ * @param {{ existedBefore: boolean; existsAfter: boolean; after: string | null }} item
+ * @returns {null | { category: "changed externally", cause: string }}
+ */
+export function checkAfterState(snapshot, item) {
+  if ("reason" in snapshot) return { category: "changed externally", cause: snapshot.reason }
+  if (!item.existsAfter) {
+    return snapshot.text === null ? null : { category: "changed externally", cause: "unexpectedly present" }
+  }
+  if (snapshot.text === null) return { category: "changed externally", cause: "unexpectedly missing" }
+  return snapshot.text === item.after ? null : { category: "changed externally", cause: "content changed" }
+}
+
+/**
+ * @param {{ text: string | null } | { reason: string }} snapshot
+ * @param {{ existedBefore: boolean; before: string | null; existsAfter: boolean; after: string | null }} item
+ * @returns {"unchanged" | "restore" | "changed externally"}
+ */
+export function classifyCompensation(snapshot, item) {
+  const fate = classifyRevertFate(snapshot, item)
+  if (fate === "applied") return "unchanged"
+  if (fate === "reverted") return "restore"
+  return "changed externally"
 }
 
 /**
@@ -229,27 +310,47 @@ export function snapshotLimit(maxFileBytes, item) {
 /**
  * @param {{
  *   id: string; retryCommand: string;
- *   failed: { path: string; category: string; cause: string } | null;
+ *   failed: { path: string; category: string; cause: string }[];
  *   rolledBack: string[]; unchanged: string[];
  *   rollbackFailed: { path: string; category: string; cause: string }[];
  *   notes: string[]; remainingApplied: string[]; reverted: string[]; unknown: string[];
+ *   journalUnsaved?: boolean;
  * }} input
  * @returns {string}
  */
 export function formatRevertFailure(input) {
   const lines = [`revert failed ${input.id}:`]
-  if (input.failed) lines.push(`  failed: ${input.failed.path}: ${input.failed.category} (${input.failed.cause})`)
+  for (const failure of input.failed) {
+    lines.push(`  failed: ${failure.path}: ${failure.category} (${failure.cause})`)
+  }
   for (const file of input.rolledBack) lines.push(`  rolled back: ${file}`)
   for (const file of input.unchanged) lines.push(`  unchanged: ${file}`)
   for (const failure of input.rollbackFailed) {
     lines.push(`  rollback failed: ${failure.path}: ${failure.category} (${failure.cause})`)
   }
   for (const note of input.notes) lines.push(`  ${note}`)
-  if (input.rollbackFailed.length === 0 && input.reverted.length === 0 && input.unknown.length === 0) {
-    lines.push(`  no files changed; ${input.rolledBack.length + input.unchanged.length} file(s) in after state`)
-    lines.push(`  next: fix the cause, then ${input.retryCommand}`)
-  } else {
+  if (input.rollbackFailed.length > 0) {
     lines.push("  rollback incomplete; mixed states — see /x2-changes")
+    if (input.journalUnsaved) {
+      lines.push(
+        "  warning: journal entry not saved; files may have changed, journal will be reconciled on next access",
+      )
+    }
+    if (input.remainingApplied.length > 0) lines.push(`  next: fix the cause, then ${input.retryCommand}`)
+    for (const file of input.unknown) {
+      lines.push(
+        `  next: ${file}: content is unknown (does not match before or after); restore from git/backup, automatic undo is not possible`,
+      )
+    }
+  } else {
+    const inAfter = input.rolledBack.length + input.unchanged.length
+    lines.push(inAfter > 0 ? `  no files changed; ${inAfter} file(s) in after state` : "  no files changed")
+    for (const file of input.reverted) lines.push(`  already in before state: ${file} (no action needed)`)
+    if (input.journalUnsaved) {
+      lines.push(
+        "  warning: journal entry not saved; files were not changed, journal will be reconciled on next access",
+      )
+    }
     if (input.remainingApplied.length > 0) lines.push(`  next: fix the cause, then ${input.retryCommand}`)
     for (const file of input.unknown) {
       lines.push(
@@ -302,6 +403,8 @@ export default {
     const maxFileBytes = positiveIntOption(options, "maxFileBytes", 262144)
     const maxOperations = positiveIntOption(options, "maxOperations", 50)
     const maxDiffLines = positiveIntOption(options, "maxDiffLines", 200)
+    const lockTimeoutMs = positiveIntOption(options, "lockTimeoutMs", 2000)
+    const lockStaleMs = positiveIntOption(options, "lockStaleMs", 60000)
 
     let realRoot
     try {
@@ -309,6 +412,12 @@ export default {
     } catch {
       realRoot = path.resolve(String(ctx.location?.directory ?? process.cwd()))
     }
+
+    const lockDir =
+      typeof process.env.X2_CHANGE_JOURNAL_LOCK_DIR === "string" && process.env.X2_CHANGE_JOURNAL_LOCK_DIR !== ""
+        ? process.env.X2_CHANGE_JOURNAL_LOCK_DIR
+        : os.tmpdir()
+    const lockPath = journalLockPath(realRoot, lockDir)
 
     const commandRegistration = await ctx.command.transform((editor) => {
       editor.add({
@@ -344,125 +453,491 @@ export default {
       }
       while (pending.size >= PENDING_MAX) pending.delete(pending.keys().next().value)
     }
-    let tail = Promise.resolve()
-    let revertTail = Promise.resolve()
+    let journalTail = Promise.resolve()
+    let lockSeq = 0
+    let unrecorded = 0
 
     const enqueue = (task) => {
-      const next = tail.then(task, task)
-      tail = next.catch(() => {})
+      const next = journalTail.then(task, task)
+      journalTail = next.catch(() => {})
       return next
     }
 
-    const enqueueRevert = (task) => {
-      const next = revertTail.then(task, task)
-      revertTail = next.catch(() => {})
-      return next
-    }
-
-    const readMeta = async () => {
-      const raw = await ctx.storage.get(META_KEY)
-      if (!raw || typeof raw !== "object") return { skipped: 0, evicted: 0 }
-      return {
-        skipped: Number.isInteger(raw.skipped) ? raw.skipped : 0,
-        evicted: Number.isInteger(raw.evicted) ? raw.evicted : 0,
-        ...(typeof raw.lastSkip === "string" ? { lastSkip: raw.lastSkip } : {}),
-      }
-    }
-
-    const scanOps = async () => {
-      const entries = []
-      let after
-      for (;;) {
-        const page = await ctx.storage.scan({
-          prefix: OP_PREFIX,
-          ...(after === undefined ? {} : { after }),
-          limit: SCAN_LIMIT,
-        })
-        const batch = page?.entries ?? []
-        entries.push(...batch)
-        if (batch.length === 0 || page?.next === undefined) break
-        after = page.next
-      }
-      return sortOps(entries.map((entry) => entry.value))
-    }
-
-    const loadOps = async () => {
+    const quiet = (fn) => {
       try {
-        return await enqueue(scanOps)
+        fn()
+        return null
+      } catch (error) {
+        return error
+      }
+    }
+
+    const isEnoent = (error) =>
+      Boolean(error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+
+    const readLockRecord = () => {
+      let raw
+      try {
+        raw = readFileSync(lockPath, "utf8")
+      } catch (error) {
+        return { ok: false, cause: error }
+      }
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === "object" && Number.isInteger(parsed.pid)) {
+          return { ok: true, raw, pid: parsed.pid }
+        }
       } catch {
-        warn("storage scan failed")
-        return []
+        return { ok: true, raw, pid: null }
+      }
+      return { ok: true, raw, pid: null }
+    }
+
+    const isPidAlive = (pid) => {
+      if (!Number.isInteger(pid) || pid <= 0) return false
+      try {
+        process.kill(pid, 0)
+        return true
+      } catch (error) {
+        return !(error && typeof error === "object" && "code" in error && error.code === "ESRCH")
       }
     }
 
-    const loadMeta = async () => {
+    const clearStaleLock = (expectedRaw) => {
+      let current
       try {
-        return await enqueue(readMeta)
+        current = readFileSync(lockPath, "utf8")
+      } catch (error) {
+        if (isEnoent(error)) return null
+        return error
+      }
+      if (current !== expectedRaw) return null
+      try {
+        unlinkSync(lockPath)
+        return null
+      } catch (error) {
+        if (isEnoent(error)) return null
+        return error
+      }
+    }
+
+    const tryAcquireOnce = () => {
+      const token = `${process.pid}_${Date.now()}_${++lockSeq}`
+      let fd
+      try {
+        fd = openSync(lockPath, "wx", 0o600)
+      } catch (error) {
+        if (error && typeof error === "object" && "code" in error && error.code === "EEXIST") {
+          const record = readLockRecord()
+          if (!record.ok) {
+            return isEnoent(record.cause)
+              ? { ok: false, kind: "retry" }
+              : { ok: false, kind: "failed", cause: record.cause }
+          }
+          let ageMs
+          try {
+            ageMs = Date.now() - statSync(lockPath).mtimeMs
+          } catch (statError) {
+            if (isEnoent(statError)) return { ok: false, kind: "retry" }
+            return { ok: false, kind: "failed", cause: statError }
+          }
+          if ((record.pid === null || isPidAlive(record.pid)) && ageMs <= lockStaleMs) {
+            return { ok: false, kind: "busy" }
+          }
+          const clearError = clearStaleLock(record.raw)
+          if (clearError) return { ok: false, kind: "failed", cause: clearError }
+          return { ok: false, kind: "retry" }
+        }
+        return { ok: false, kind: "failed", cause: error }
+      }
+      const removeOwnLock = () => {
+        const raw = quiet(() => readFileSync(lockPath, "utf8"))
+        if (typeof raw === "string" && (raw === "" || raw.includes(token))) {
+          quiet(() => unlinkSync(lockPath))
+        }
+      }
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, token, acquiredAt: Date.now() }), "utf8")
+      } catch (error) {
+        quiet(() => closeSync(fd))
+        removeOwnLock()
+        return { ok: false, kind: "failed", cause: error }
+      }
+      const closeError = quiet(() => closeSync(fd))
+      if (closeError) {
+        removeOwnLock()
+        return { ok: false, kind: "failed", cause: closeError }
+      }
+      return { ok: true, token }
+    }
+
+    const tryAcquireJournalLock = () => {
+      const first = tryAcquireOnce()
+      if (first.ok || first.kind !== "retry") return first
+      const second = tryAcquireOnce()
+      return second.kind === "retry" ? { ...second, kind: "busy" } : second
+    }
+
+    const acquireJournalLock = async () => {
+      const deadline = Date.now() + lockTimeoutMs
+      for (;;) {
+        const attempt = tryAcquireJournalLock()
+        if (attempt.ok || attempt.kind === "failed") return attempt
+        if (Date.now() >= deadline) return { ok: false, kind: "busy" }
+        await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now()))))
+      }
+    }
+
+    const releaseJournalLock = (token) => {
+      let raw
+      try {
+        raw = readFileSync(lockPath, "utf8")
+      } catch (error) {
+        if (isEnoent(error)) return
+        warn("lock release read failed")
+        return
+      }
+      let record
+      try {
+        record = JSON.parse(raw)
+      } catch {
+        return
+      }
+      if (!record || typeof record !== "object" || record.token !== token) return
+      try {
+        unlinkSync(lockPath)
+      } catch (error) {
+        if (isEnoent(error)) return
+        warn("lock release failed")
+      }
+    }
+
+    /**
+     * @typedef {{
+     *   opID: string | null; applied: number; reverted: number; unknown: number;
+     *   asRecorded: boolean; pendingSave?: boolean; note?: string;
+     * }} RecoveryInfo
+     */
+
+    /** @returns {Promise<RecoveryInfo | null>} */
+    const recoverWithSoftFailure = async () => {
+      try {
+        return await recoverTxLocked()
+      } catch {
+        warn("recovery failed")
+        return null
+      }
+    }
+
+    /**
+     * @template T
+     * @param {(info: {recovery: RecoveryInfo | null}) => Promise<T>} task
+     * @returns {Promise<T>}
+     */
+    const withJournalLock = async (task) =>
+      enqueue(async () => {
+        const acquired = await acquireJournalLock()
+        if (!acquired.ok) throw new JournalLockError(acquired.kind, acquired.cause)
+        try {
+          const recovery = await recoverWithSoftFailure()
+          return await task({ recovery })
+        } finally {
+          releaseJournalLock(acquired.token)
+        }
+      })
+
+    /**
+     * @template T
+     * @param {(info: {staleReason: "busy" | "lock failed" | null, recovery: RecoveryInfo | null}) => Promise<T>} task
+     * @returns {Promise<T>}
+     */
+    const readJournal = async (task) =>
+      enqueue(async () => {
+        const acquired = tryAcquireJournalLock()
+        if (acquired.ok) {
+          try {
+            const recovery = await recoverWithSoftFailure()
+            return await task({ staleReason: null, recovery })
+          } finally {
+            releaseJournalLock(acquired.token)
+          }
+        }
+        return task({ staleReason: acquired.kind === "failed" ? "lock failed" : "busy", recovery: null })
+      })
+
+    /** @returns {Promise<{skipped: number, evicted: number, lastSkip?: string, lastRecovery?: object}>} */
+    const readMetaLocked = async () => {
+      try {
+        const raw = await ctx.storage.get(META_KEY)
+        if (!raw || typeof raw !== "object") return { skipped: 0, evicted: 0 }
+        return {
+          skipped: Number.isInteger(raw.skipped) ? raw.skipped : 0,
+          evicted: Number.isInteger(raw.evicted) ? raw.evicted : 0,
+          ...(typeof raw.lastSkip === "string" ? { lastSkip: raw.lastSkip } : {}),
+          ...(raw.lastRecovery && typeof raw.lastRecovery === "object" ? { lastRecovery: raw.lastRecovery } : {}),
+        }
       } catch {
         warn("storage read failed")
         return { skipped: 0, evicted: 0 }
       }
     }
 
-    const recordSkip = async (reason) => {
+    /** @param {{skipped: number, evicted: number, lastSkip?: string, lastRecovery?: object}} meta */
+    const writeMetaLocked = async (meta) => {
       try {
-        await enqueue(async () => {
-          const meta = await readMeta()
-          await ctx.storage.set(META_KEY, { ...meta, skipped: meta.skipped + 1, lastSkip: reason })
-        })
+        await ctx.storage.set(META_KEY, meta)
       } catch {
         warn("storage write failed")
       }
+    }
+
+    const scanOpsLocked = async () => {
+      try {
+        const entries = []
+        let after
+        for (;;) {
+          const page = await ctx.storage.scan({
+            prefix: OP_PREFIX,
+            ...(after === undefined ? {} : { after }),
+            limit: SCAN_LIMIT,
+          })
+          const batch = page?.entries ?? []
+          entries.push(...batch)
+          if (batch.length === 0 || page?.next === undefined) break
+          after = page.next
+        }
+        return sortOps(entries.map((entry) => entry.value))
+      } catch {
+        warn("storage scan failed")
+        return []
+      }
+    }
+
+    const reportLockUnavailable = () => {
+      unrecorded++
+      console.warn("[x2-change-journal] journal lock unavailable; operation not recorded")
+    }
+
+    const recordSkipLocked = async (reason) => {
+      try {
+        const meta = await readMetaLocked()
+        await ctx.storage.set(META_KEY, { ...meta, skipped: meta.skipped + 1, lastSkip: reason })
+      } catch {
+        warn("storage write failed")
+      }
+    }
+
+    const persistOpLocked = async (op) => {
+      try {
+        const existing = await scanOpsLocked()
+        let evicted = 0
+        while (existing.length >= maxOperations) {
+          const oldest = existing.shift()
+          await ctx.storage.remove(`${OP_PREFIX}${oldest.id}`)
+          evicted++
+        }
+        await ctx.storage.set(`${OP_PREFIX}${op.id}`, op)
+        if (evicted > 0) {
+          const meta = await readMetaLocked()
+          await ctx.storage.set(META_KEY, { ...meta, evicted: meta.evicted + evicted })
+        }
+      } catch {
+        warn("storage write failed")
+      }
+    }
+
+    /** @returns {Promise<boolean>} */
+    const saveOpLocked = async (op) => {
+      try {
+        await ctx.storage.set(`${OP_PREFIX}${op.id}`, op)
+        return true
+      } catch {
+        console.warn("[x2-change-journal] journal entry not saved; will reconcile on next access")
+        return false
+      }
+    }
+
+    const removeTxLocked = async () => {
+      try {
+        await ctx.storage.remove(TX_KEY)
+      } catch {
+        warn("unfinished revert intent cleanup failed")
+      }
+    }
+
+    /**
+     * @param {Array<{fate: string}>} files
+     * @returns {{applied: number, reverted: number, unknown: number}}
+     */
+    const countFates = (files) => ({
+      applied: files.filter((item) => item.fate === "applied").length,
+      reverted: files.filter((item) => item.fate === "reverted").length,
+      unknown: files.filter((item) => item.fate === "unknown").length,
+    })
+
+    /** @returns {Promise<RecoveryInfo | null>} */
+    const recoverTxLocked = async () => {
+      let tx
+      try {
+        tx = await ctx.storage.get(TX_KEY)
+      } catch {
+        warn("storage read failed")
+        return null
+      }
+      if (tx === undefined || tx === null) return null
+      const invalid =
+        !tx ||
+        typeof tx !== "object" ||
+        typeof tx.opID !== "string" ||
+        !Array.isArray(tx.selected) ||
+        !tx.op ||
+        typeof tx.op !== "object" ||
+        !Array.isArray(tx.op.files)
+      if (invalid) {
+        const note = "unfinished revert intent unreadable; state not changed"
+        console.warn(`[x2-change-journal] ${note}`)
+        await removeTxLocked()
+        const meta = await readMetaLocked()
+        await writeMetaLocked({ ...meta, lastRecovery: { note } })
+        return { opID: null, applied: 0, reverted: 0, unknown: 0, asRecorded: false, note }
+      }
+
+      const current = await ctx.storage.get(`${OP_PREFIX}${tx.opID}`)
+      const restored = !current || typeof current !== "object" || !Array.isArray(current.files)
+      const op = restored
+        ? { ...structuredClone(tx.op), id: tx.opID, restoredByRecovery: true }
+        : structuredClone(current)
+      const files = op.files
+      const selectedSet = new Set(tx.selected)
+      const allSelectedApplied = tx.op.files
+        .filter((item) => selectedSet.has(item.path))
+        .every((item) => item.fate === "applied")
+      let asRecorded = false
+      let changed = false
+      if (allSelectedApplied) {
+        for (const item of files) {
+          if (!selectedSet.has(item.path)) continue
+          const resolved = resolveTarget(realRoot, item.path)
+          const snapshot = resolved.reason
+            ? { reason: resolved.reason }
+            : readSnapshot(resolved.full, snapshotLimit(maxFileBytes, item))
+          const fate = classifyRevertFate(snapshot, item)
+          if (fate !== item.fate) changed = true
+          item.fate = fate
+        }
+      } else {
+        asRecorded = true
+      }
+      const counts = countFates(files)
+      if (restored || changed) {
+        const saved = await saveOpLocked(op)
+        if (!saved) return { opID: tx.opID, ...counts, asRecorded, pendingSave: true }
+      }
+      const meta = await readMetaLocked()
+      await writeMetaLocked({
+        ...meta,
+        lastRecovery: {
+          opID: tx.opID,
+          ...counts,
+          ...(asRecorded ? { asRecorded: true } : {}),
+        },
+      })
+      console.warn(
+        `[x2-change-journal] recovered unfinished revert ${tx.opID} after crash (applied ${counts.applied}, reverted ${counts.reverted}, unknown ${counts.unknown})`,
+      )
+      await removeTxLocked()
+      return { opID: tx.opID, ...counts, asRecorded }
+    }
+
+    /** @param {{id: string, files: Array<{fate: string}>}} op */
+    const reconcileLastRecoveryLocked = async (op) => {
+      const meta = await readMetaLocked()
+      if (meta.lastRecovery?.opID !== op.id) return
+      const nextMeta = { ...meta }
+      delete nextMeta.lastRecovery
+      const counts = countFates(op.files)
+      if (counts.applied > 0) {
+        nextMeta.lastRecovery = {
+          opID: op.id,
+          ...counts,
+          ...(meta.lastRecovery.asRecorded ? { asRecorded: true } : {}),
+        }
+      }
+      await writeMetaLocked(nextMeta)
     }
 
     const persistOp = async (op) => {
       try {
-        await enqueue(async () => {
-          const existing = await scanOps()
-          let evicted = 0
-          while (existing.length >= maxOperations) {
-            const oldest = existing.shift()
-            await ctx.storage.remove(`${OP_PREFIX}${oldest.id}`)
-            evicted++
-          }
-          await ctx.storage.set(`${OP_PREFIX}${op.id}`, op)
-          if (evicted > 0) {
-            const meta = await readMeta()
-            await ctx.storage.set(META_KEY, { ...meta, evicted: meta.evicted + evicted })
-          }
-        })
-      } catch {
-        warn("storage write failed")
+        await withJournalLock(() => persistOpLocked(op))
+      } catch (error) {
+        if (error instanceof JournalLockError) reportLockUnavailable()
+        else warn("storage write failed")
       }
     }
 
-    const saveOp = async (op) => {
+    const recordSkip = async (reason) => {
       try {
-        await enqueue(() => ctx.storage.set(`${OP_PREFIX}${op.id}`, op))
-      } catch {
-        warn("storage write failed")
+        await withJournalLock(() => recordSkipLocked(reason))
+      } catch (error) {
+        if (error instanceof JournalLockError) reportLockUnavailable()
+        else warn("storage write failed")
       }
     }
 
     const outcomeText = (op) =>
       op.outcome === "error" ? `error (partial: ${op.files.length} files changed)` : String(op.outcome ?? "applied")
 
-    const formatList = async (sessionID, all) => {
-      const [list, meta] = await Promise.all([loadOps(), loadMeta()])
+    /** @param {string} sessionID @param {boolean} all @param {"busy" | "lock failed" | null} staleReason @param {RecoveryInfo | null} [recoveryInCall] */
+    const formatList = async (sessionID, all, staleReason, recoveryInCall) => {
+      const [list, meta] = await Promise.all([scanOpsLocked(), readMetaLocked()])
+      const shown = all ? list : list.filter((op) => op.sessionID === sessionID)
+      const lastRecovery = meta.lastRecovery
+      const recoveryLines = []
+      if (lastRecovery?.note) {
+        recoveryLines.push(`last recovery: ${lastRecovery.note}`)
+      } else if (lastRecovery?.opID && shown.some((op) => op.id === lastRecovery.opID)) {
+        const op = shown.find((item) => item.id === lastRecovery.opID)
+        const counts = countFates(op.files)
+        const suffix = lastRecovery.asRecorded
+          ? " (as recorded)"
+          : recoveryInCall?.opID === op.id && !recoveryInCall?.pendingSave
+            ? " (recovered now)"
+            : ""
+        recoveryLines.push(
+          `last recovery: ${op.id} (applied ${counts.applied}, reverted ${counts.reverted}, unknown ${counts.unknown}; files were not changed; no automatic undo)${suffix}`,
+        )
+        if (counts.applied > 0) {
+          const flags = `${op.files.length > 1 ? " --all" : ""}${op.files.some((f) => f.fate === "applied" && !f.existedBefore) ? " --delete" : ""}`
+          recoveryLines.push(`  next: /x2-undo ${op.id}${flags}`)
+        }
+        if (counts.unknown > 0) {
+          recoveryLines.push("  next: restore unknown files from git/backup (automatic undo is not possible)")
+        }
+      }
       const lines = [
         "journal: enabled",
         `operations: ${list.length}, skipped: ${meta.skipped}, evicted: ${meta.evicted}`,
+        ...(unrecorded > 0 ? [`unrecorded: ${unrecorded} (journal lock unavailable; operations/skip not recorded)`] : []),
         ...(meta.lastSkip ? [`last skip: ${meta.lastSkip}`] : []),
+        ...recoveryLines,
+        ...(recoveryInCall?.pendingSave
+          ? ["warning: journal may be stale (journal entry not saved; recovery deferred)"]
+          : []),
+        ...(staleReason === "busy"
+          ? ["warning: journal may be stale (another process holds lock; recovery deferred)"]
+          : staleReason === "lock failed"
+            ? ["warning: journal may be stale (lock unavailable; recovery deferred)"]
+            : []),
         "hint: all:true — все сессии",
       ]
-      const shown = all ? list : list.filter((op) => op.sessionID === sessionID)
       if (shown.length === 0) {
         lines.push("no operations in this session (all:true — все сессии)")
         return lines.join("\n")
       }
       for (const op of shown) {
         const suffix = all ? ` sessionID=${op.sessionID}` : ""
-        lines.push(`${op.id} ${op.tool} ${outcomeText(op)} ${op.createdAt ?? ""}${suffix}`)
+        const restored = op.restoredByRecovery ? " (restored by recovery)" : ""
+        lines.push(`${op.id} ${op.tool} ${outcomeText(op)} ${op.createdAt ?? ""}${restored}${suffix}`)
         for (const file of op.files) lines.push(`  ${file.path} ${file.fate}`)
       }
       return lines.join("\n")
@@ -491,16 +966,20 @@ export default {
       return lines.join("\n")
     }
 
-    const diffByID = async (id, file) => {
-      const list = await loadOps()
-      const op = list.find((item) => item.id === id)
-      if (!op) return `unknown id: ${id} (available: ${list.map((item) => item.id).join(", ") || "none"})`
-      return formatDiff(op, file)
-    }
+    const diffByID = (id, file) =>
+      readJournal(async () => {
+        const list = await scanOpsLocked()
+        const op = list.find((item) => item.id === id)
+        if (!op) return `unknown id: ${id} (available: ${list.map((item) => item.id).join(", ") || "none"})`
+        return formatDiff(op, file)
+      })
 
     const changesInput = async (input, sessionID) => {
       const action = input?.action
-      if (action === "list") return formatList(sessionID, input.all === true)
+      if (action === "list")
+        return readJournal(({ staleReason, recovery }) =>
+          formatList(sessionID, input.all === true, staleReason, recovery),
+        )
       if (action === "diff") {
         if (input.all === true) return "all is only supported for list; use diff with an id"
         if (typeof input.id !== "string" || !input.id) return 'usage: diff requires id (x2_changes {action:"diff", id:"..."})'
@@ -513,7 +992,9 @@ export default {
       const parsed = tokenize(input?.prompt?.text ?? "")
       if (parsed.error) return `usage: /x2-changes [list] | /x2-changes diff <id> [file] (${parsed.error})`
       const args = stripCommandName(parsed.tokens, "x2-changes")
-      if (args.length === 0 || args[0] === "list") return formatList(input.sessionID, false)
+      if (args.length === 0 || args[0] === "list") {
+        return readJournal(({ staleReason, recovery }) => formatList(input.sessionID, false, staleReason, recovery))
+      }
       if (args[0] === "diff") {
         if (args.length < 2) return "usage: /x2-changes diff <id> [file]"
         return diffByID(args[1], args[2])
@@ -523,8 +1004,8 @@ export default {
 
     const normalizePath = (raw) => path.relative(realRoot, path.resolve(realRoot, cleanPath(raw))).split(path.sep).join("/")
 
-    const revertOperation = async (id, fileArg, { all, allowDelete, sessionID }) => {
-      const list = await loadOps()
+    const revertOperationLocked = async (id, fileArg, { all, allowDelete, sessionID }) => {
+      const list = await scanOpsLocked()
       const index = list.findIndex((item) => item.id === id)
       if (index < 0) {
         const available = list
@@ -622,24 +1103,111 @@ export default {
       }
       if (errors.length > 0) return `preflight failed; no files changed:\n  ${errors.join("\n  ")}`
 
-      const attempted = []
-      let failed = null
+      const retryCommand = `/x2-undo ${id}${fileArg !== undefined ? ` ${quoteArg(fileArg)}` : ""}${all ? " --all" : ""}${allowDelete ? " --delete" : ""}`
+      const tx = {
+        opID: op.id,
+        selected: selected.map((item) => item.path),
+        op: structuredClone(op),
+        startedAt: new Date().toISOString(),
+      }
+      try {
+        await ctx.storage.set(TX_KEY, tx)
+      } catch {
+        return `revert failed ${id}:\n  journal intent write failed; no files changed\n  next: check journal storage (disk space/permissions), then ${retryCommand}`
+      }
+
+      const originalFates = op.files.map((item) => item.fate)
+      const restoreFates = () => {
+        op.files.forEach((item, i) => {
+          item.fate = originalFates[i]
+        })
+      }
+      const fatesChanged = () => op.files.some((item, i) => item.fate !== originalFates[i])
+      const selectedFates = () => ({
+        remainingApplied: selected.filter((item) => item.fate === "applied").map((item) => item.path),
+        reverted: selected.filter((item) => item.fate === "reverted").map((item) => item.path),
+        unknown: selected.filter((item) => item.fate === "unknown").map((item) => item.path),
+      })
+
+      const conflicts = []
       for (const action of actions) {
+        const resolved = resolveTarget(realRoot, action.item.path)
+        if (resolved.reason) {
+          action.item.fate = "unknown"
+          conflicts.push({ path: action.item.path, category: "changed externally", cause: resolved.reason })
+          continue
+        }
+        const snapshot = readSnapshot(resolved.full, snapshotLimit(maxFileBytes, action.item))
+        const conflict = checkAfterState(snapshot, action.item)
+        if (conflict) {
+          action.item.fate = classifyRevertFate(snapshot, action.item)
+          conflicts.push({ path: action.item.path, ...conflict })
+        }
+      }
+      if (conflicts.length > 0) {
+        let saved = false
+        const changed = fatesChanged()
+        if (changed) saved = await saveOpLocked(op)
+        if (saved) {
+          await removeTxLocked()
+          await reconcileLastRecoveryLocked(op)
+        } else if (!changed) {
+          await removeTxLocked()
+        } else {
+          restoreFates()
+        }
+        return formatRevertFailure({
+          id,
+          retryCommand,
+          failed: conflicts,
+          rolledBack: [],
+          unchanged: [],
+          rollbackFailed: [],
+          notes,
+          ...selectedFates(),
+          journalUnsaved: changed && !saved,
+        })
+      }
+
+      const attempted = []
+      let failed = []
+      for (const action of actions) {
+        const snapshot = readSnapshot(action.full, snapshotLimit(maxFileBytes, action.item))
+        const conflict = checkAfterState(snapshot, action.item)
+        if (conflict) {
+          failed = [{ path: action.item.path, ...conflict }]
+          action.item.fate = classifyRevertFate(snapshot, action.item)
+          break
+        }
         attempted.push(action)
-        const error = applyFileState(action, action.item.existedBefore, action.item.before)
+        const error = applyFileState(
+          action,
+          action.item.existedBefore,
+          action.item.before,
+          action.item.existedBefore ? validMode(action.item.modeBefore) : undefined,
+        )
         if (error) {
-          failed = { path: action.item.path, ...error }
+          failed = [{ path: action.item.path, ...error }]
           break
         }
       }
 
-      if (failed === null) {
+      if (failed.length === 0) {
         for (const action of actions) action.item.fate = "reverted"
-        await saveOp(op)
+        const saved = await saveOpLocked(op)
+        if (saved) {
+          await removeTxLocked()
+          await reconcileLastRecoveryLocked(op)
+        } else {
+          restoreFates()
+        }
         return [
           `reverted ${id}:`,
           ...actions.map((action) => `  ${action.item.existedBefore ? "restored" : "deleted"} ${action.item.path}`),
           ...notes.map((line) => `  ${line}`),
+          ...(saved
+            ? []
+            : ["  warning: journal entry not saved; files were reverted, journal will be reconciled on next access"]),
         ].join("\n")
       }
 
@@ -648,8 +1216,20 @@ export default {
         const action = attempted[i]
         const limit = snapshotLimit(maxFileBytes, action.item)
         const current = readSnapshot(action.full, limit)
-        if (classifyRevertFate(current, action.item) === "applied") {
+        const decision = classifyCompensation(current, action.item)
+        if (decision === "unchanged") {
           compensation.set(i, { kind: "unchanged" })
+          continue
+        }
+        if (decision === "changed externally") {
+          action.item.fate = "unknown"
+          compensation.set(i, {
+            kind: "rollbackFailed",
+            failure: {
+              category: "changed externally",
+              cause: checkAfterState(current, action.item)?.cause ?? "content changed",
+            },
+          })
           continue
         }
         const error = applyFileState(action, action.item.existsAfter, action.item.after, action.mode)
@@ -681,11 +1261,17 @@ export default {
         else if (entry.kind === "unchanged") unchanged.push(file)
         else rollbackFailed.push({ path: file, ...entry.failure })
       }
-      const remainingApplied = selected.filter((item) => item.fate === "applied").map((item) => item.path)
-      const reverted = selected.filter((item) => item.fate === "reverted").map((item) => item.path)
-      const unknown = selected.filter((item) => item.fate === "unknown").map((item) => item.path)
-      if (reverted.length > 0 || unknown.length > 0) await saveOp(op)
-      const retryCommand = `/x2-undo ${id}${fileArg !== undefined ? ` ${quoteArg(fileArg)}` : ""}${all ? " --all" : ""}${allowDelete ? " --delete" : ""}`
+      const changed = fatesChanged()
+      let saved = false
+      if (changed) saved = await saveOpLocked(op)
+      if (saved) {
+        await removeTxLocked()
+        await reconcileLastRecoveryLocked(op)
+      } else if (!changed) {
+        await removeTxLocked()
+      } else {
+        restoreFates()
+      }
       return formatRevertFailure({
         id,
         retryCommand,
@@ -694,9 +1280,8 @@ export default {
         unchanged,
         rollbackFailed,
         notes,
-        remainingApplied,
-        reverted,
-        unknown,
+        ...selectedFates(),
+        journalUnsaved: changed && !saved,
       })
     }
 
@@ -708,7 +1293,27 @@ export default {
       const allowDelete = args.includes("--delete")
       const positional = args.filter((arg) => arg !== "--all" && arg !== "--delete")
       if (positional.length === 0) return "usage: /x2-undo <id> [file] [--all] [--delete]"
-      return enqueueRevert(() => revertOperation(positional[0], positional[1], { all, allowDelete, sessionID: input.sessionID }))
+      try {
+        return await withJournalLock(async ({ recovery }) => {
+          const result = await revertOperationLocked(positional[0], positional[1], {
+            all,
+            allowDelete,
+            sessionID: input.sessionID,
+          })
+          let prefix = ""
+          if (recovery?.opID && !recovery.pendingSave) {
+            prefix = `recovered unfinished revert ${recovery.opID} (applied ${recovery.applied}, reverted ${recovery.reverted}, unknown ${recovery.unknown}; files were not changed)${recovery.asRecorded ? " (as recorded)" : ""}\n`
+          } else if (recovery?.note) {
+            prefix = `recovery: ${recovery.note}\n`
+          }
+          return prefix + result
+        })
+      } catch (error) {
+        if (error instanceof JournalLockError) {
+          return error.kind === "busy" ? lockBusyMessage() : lockFailedMessage(error.cause)
+        }
+        throw error
+      }
     }
 
     const onBefore = async (event) => {
@@ -721,7 +1326,12 @@ export default {
         const resolved = resolveTarget(realRoot, raw)
         if (resolved.reason) return { ...resolved, before: null, skip: resolved.reason }
         const before = readSnapshot(resolved.full, maxFileBytes)
-        return { ...resolved, before: before.text, skip: before.reason }
+        return {
+          ...resolved,
+          before: before.text,
+          modeBefore: typeof before.mode === "number" ? before.mode : undefined,
+          skip: before.reason,
+        }
       })
       pending.set(event.id, {
         tool: event.tool,
@@ -758,14 +1368,18 @@ export default {
         tool: entry.tool,
         outcome: event.status === "error" ? "error" : "applied",
         createdAt: entry.createdAt,
-        files: changed.map((target) => ({
-          path: target.path,
-          existedBefore: target.before !== null,
-          existsAfter: target.after !== null,
-          before: target.before,
-          after: target.after,
-          fate: "applied",
-        })),
+        files: changed.map((target) => {
+          const modeBefore = validMode(target.modeBefore)
+          return {
+            path: target.path,
+            existedBefore: target.before !== null,
+            existsAfter: target.after !== null,
+            before: target.before,
+            after: target.after,
+            ...(modeBefore === undefined ? {} : { modeBefore }),
+            fate: "applied",
+          }
+        }),
       })
     }
 
@@ -790,6 +1404,17 @@ export default {
         execute: (input, context) => changesInput(input, context?.sessionID ?? "unknown"),
       })
     })
+
+    enqueue(async () => {
+      const acquired = tryAcquireJournalLock()
+      if (!acquired.ok) return
+      try {
+        await recoverWithSoftFailure()
+      } finally {
+        releaseJournalLock(acquired.token)
+      }
+    })
+
     return () => {
       beforeRegistration?.dispose?.()
       afterRegistration?.dispose?.()
