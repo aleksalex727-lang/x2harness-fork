@@ -1,5 +1,5 @@
 // X2Harness: server-side change journal for write/edit/patch with read-only review and user-only undo.
-import { lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs"
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 const OP_PREFIX = "x2-change-journal:op:"
@@ -190,6 +190,106 @@ function compactDiff(beforeLines, afterLines, limit) {
   return { body: all.slice(0, limit), truncated: all.length - Math.min(all.length, limit) }
 }
 
+/** @param {unknown} error @returns {string} */
+export function sanitizeFsError(error) {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : ""
+  if (code === "EACCES" || code === "EPERM") return "permission denied"
+  if (code === "ENOSPC") return "no space left"
+  if (code === "EROFS") return "read-only file system"
+  if (code === "ENOENT" || code === "ENOTDIR") return "missing path"
+  return "other error"
+}
+
+/**
+ * @param {{ text: string | null } | { reason: string }} snapshot
+ * @param {{ existedBefore: boolean; before: string | null; existsAfter: boolean; after: string | null }} item
+ * @returns {"applied" | "reverted" | "unknown"}
+ */
+export function classifyRevertFate(snapshot, item) {
+  if ("text" in snapshot) {
+    if (snapshot.text === (item.existsAfter ? item.after : null)) return "applied"
+    if (snapshot.text === (item.existedBefore ? item.before : null)) return "reverted"
+  }
+  return "unknown"
+}
+
+/**
+ * @param {number} maxFileBytes
+ * @param {{ before: string | null; after: string | null }} item
+ * @returns {number}
+ */
+export function snapshotLimit(maxFileBytes, item) {
+  return Math.max(
+    maxFileBytes,
+    Buffer.byteLength(item.after ?? "", "utf8"),
+    Buffer.byteLength(item.before ?? "", "utf8"),
+  )
+}
+
+/**
+ * @param {{
+ *   id: string; retryCommand: string;
+ *   failed: { path: string; category: string; cause: string } | null;
+ *   rolledBack: string[]; unchanged: string[];
+ *   rollbackFailed: { path: string; category: string; cause: string }[];
+ *   notes: string[]; remainingApplied: string[]; reverted: string[]; unknown: string[];
+ * }} input
+ * @returns {string}
+ */
+export function formatRevertFailure(input) {
+  const lines = [`revert failed ${input.id}:`]
+  if (input.failed) lines.push(`  failed: ${input.failed.path}: ${input.failed.category} (${input.failed.cause})`)
+  for (const file of input.rolledBack) lines.push(`  rolled back: ${file}`)
+  for (const file of input.unchanged) lines.push(`  unchanged: ${file}`)
+  for (const failure of input.rollbackFailed) {
+    lines.push(`  rollback failed: ${failure.path}: ${failure.category} (${failure.cause})`)
+  }
+  for (const note of input.notes) lines.push(`  ${note}`)
+  if (input.rollbackFailed.length === 0 && input.reverted.length === 0 && input.unknown.length === 0) {
+    lines.push(`  no files changed; ${input.rolledBack.length + input.unchanged.length} file(s) in after state`)
+    lines.push(`  next: fix the cause, then ${input.retryCommand}`)
+  } else {
+    lines.push("  rollback incomplete; mixed states — see /x2-changes")
+    if (input.remainingApplied.length > 0) lines.push(`  next: fix the cause, then ${input.retryCommand}`)
+    for (const file of input.unknown) {
+      lines.push(
+        `  next: ${file}: content is unknown (does not match before or after); restore from git/backup, automatic undo is not possible`,
+      )
+    }
+  }
+  return lines.join("\n")
+}
+
+/**
+ * @param {{ path: string; full: string }} action
+ * @param {boolean} exists
+ * @param {string | null} text
+ * @param {number} [mode]
+ * @returns {{ category: string; cause: string } | null}
+ */
+function applyFileState(action, exists, text, mode) {
+  if (!exists) {
+    try {
+      unlinkSync(action.full)
+      return null
+    } catch (error) {
+      return { category: "delete failed", cause: sanitizeFsError(error) }
+    }
+  }
+  try {
+    mkdirSync(path.dirname(action.full), { recursive: true })
+  } catch (error) {
+    return { category: "mkdir failed", cause: sanitizeFsError(error) }
+  }
+  try {
+    writeFileSync(action.full, text ?? "", "utf8")
+    if (mode !== undefined) chmodSync(action.full, mode & 0o777)
+    return null
+  } catch (error) {
+    return { category: "write failed", cause: sanitizeFsError(error) }
+  }
+}
+
 export default {
   id: "x2harness.change-journal",
   async setup(ctx) {
@@ -245,10 +345,17 @@ export default {
       while (pending.size >= PENDING_MAX) pending.delete(pending.keys().next().value)
     }
     let tail = Promise.resolve()
+    let revertTail = Promise.resolve()
 
     const enqueue = (task) => {
       const next = tail.then(task, task)
       tail = next.catch(() => {})
+      return next
+    }
+
+    const enqueueRevert = (task) => {
+      const next = revertTail.then(task, task)
+      revertTail = next.catch(() => {})
       return next
     }
 
@@ -431,6 +538,7 @@ export default {
         return `refused: operation ${id} belongs to another session; /x2-undo works only in the current session`
       }
       const notes = []
+      let unknownScope
       let selected
       if (fileArg !== undefined) {
         const wanted = normalizePath(fileArg)
@@ -439,17 +547,34 @@ export default {
           const available = op.files.map((item) => item.path).join(", ") || "none"
           return `unknown file: ${wanted} in ${id} (available: ${available})`
         }
-        selected = matches.filter((item) => item.fate !== "reverted")
-        if (selected.length === 0) return `already reverted: ${wanted} in ${id}`
+        unknownScope = matches
+        selected = matches.filter((item) => item.fate === "applied")
+        if (selected.length === 0) {
+          if (matches.some((item) => item.fate === "unknown")) {
+            return `cannot undo ${id}: ${wanted} state unknown (restore from git/backup)`
+          }
+          return `already reverted: ${wanted} in ${id}`
+        }
       } else {
         const reverted = op.files.filter((item) => item.fate === "reverted")
         if (reverted.length > 0) notes.push(`already reverted: ${reverted.map((item) => item.path).join(", ")}`)
+        unknownScope = op.files
         selected = op.files.filter((item) => item.fate === "applied")
-        if (selected.length === 0) return `already reverted: ${id}`
+        if (selected.length === 0) {
+          const unknownPaths = op.files.filter((item) => item.fate === "unknown").map((item) => item.path)
+          if (unknownPaths.length > 0) {
+            return `cannot undo ${id}: ${unknownPaths.join(", ")} state unknown (restore from git/backup)`
+          }
+          return `already reverted: ${id}`
+        }
         if (op.files.length > 1 && !all) {
           const example = `/x2-undo ${id} --all${op.files.some((item) => item.fate === "applied" && !item.existedBefore) ? " --delete" : ""}`
           return `multi-file operation ${id} requires --all: ${op.files.map((item) => item.path).join(", ")}; example: ${example}`
         }
+      }
+      const skippedUnknown = unknownScope.filter((item) => item.fate === "unknown").map((item) => item.path)
+      if (skippedUnknown.length > 0) {
+        notes.push(`skipped unknown: ${skippedUnknown.join(", ")} (restore from git/backup)`)
       }
 
       const paths = new Set(selected.map((item) => item.path))
@@ -475,7 +600,7 @@ export default {
           errors.push(`${item.path}: ${resolved.reason}`)
           continue
         }
-        const current = readSnapshot(resolved.full, Math.max(maxFileBytes, Buffer.byteLength(item.after ?? "", "utf8")))
+        const current = readSnapshot(resolved.full, snapshotLimit(maxFileBytes, item))
         if (current.reason) {
           errors.push(`${item.path}: changed externally (${current.reason})`)
           continue
@@ -484,34 +609,95 @@ export default {
           errors.push(`${item.path}: changed externally (expected ${item.existsAfter ? "after state" : "absent"})`)
           continue
         }
-        actions.push({ item, full: resolved.full })
+        let mode
+        if (item.existsAfter) {
+          try {
+            mode = statSync(resolved.full).mode
+          } catch {
+            errors.push(`${item.path}: changed externally (unreadable)`)
+            continue
+          }
+        }
+        actions.push({ item, full: resolved.full, mode })
       }
       if (errors.length > 0) return `preflight failed; no files changed:\n  ${errors.join("\n  ")}`
 
-      const done = []
-      const failed = []
+      const attempted = []
+      let failed = null
       for (const action of actions) {
-        try {
-          if (!action.item.existedBefore) {
-            unlinkSync(action.full)
-            done.push(`deleted ${action.item.path}`)
-          } else {
-            mkdirSync(path.dirname(action.full), { recursive: true })
-            writeFileSync(action.full, action.item.before, "utf8")
-            done.push(`restored ${action.item.path}`)
-          }
-          action.item.fate = "reverted"
-        } catch {
-          failed.push(`${action.item.path}: write failed`)
+        attempted.push(action)
+        const error = applyFileState(action, action.item.existedBefore, action.item.before)
+        if (error) {
+          failed = { path: action.item.path, ...error }
+          break
         }
       }
-      await saveOp(op)
-      return [
-        done.length === 0 && failed.length > 0 ? `revert failed ${id}:` : `reverted ${id}:`,
-        ...done.map((line) => `  ${line}`),
-        ...notes.map((line) => `  ${line}`),
-        ...failed.map((line) => `  failed: ${line}`),
-      ].join("\n")
+
+      if (failed === null) {
+        for (const action of actions) action.item.fate = "reverted"
+        await saveOp(op)
+        return [
+          `reverted ${id}:`,
+          ...actions.map((action) => `  ${action.item.existedBefore ? "restored" : "deleted"} ${action.item.path}`),
+          ...notes.map((line) => `  ${line}`),
+        ].join("\n")
+      }
+
+      const compensation = new Map()
+      for (let i = attempted.length - 1; i >= 0; i--) {
+        const action = attempted[i]
+        const limit = snapshotLimit(maxFileBytes, action.item)
+        const current = readSnapshot(action.full, limit)
+        if (classifyRevertFate(current, action.item) === "applied") {
+          compensation.set(i, { kind: "unchanged" })
+          continue
+        }
+        const error = applyFileState(action, action.item.existsAfter, action.item.after, action.mode)
+        const confirmed = classifyRevertFate(readSnapshot(action.full, limit), action.item)
+        if (confirmed === "applied") {
+          compensation.set(i, error ? { kind: "rollbackFailed", failure: error } : { kind: "rolledBack" })
+        } else if (confirmed === "reverted") {
+          action.item.fate = "reverted"
+          compensation.set(i, {
+            kind: "rollbackFailed",
+            failure: error ?? { category: "state unknown", cause: "state mismatch" },
+          })
+        } else {
+          action.item.fate = "unknown"
+          compensation.set(i, {
+            kind: "rollbackFailed",
+            failure: { category: "state unknown", cause: "state mismatch" },
+          })
+        }
+      }
+
+      const rolledBack = []
+      const unchanged = []
+      const rollbackFailed = []
+      for (let i = 0; i < actions.length; i++) {
+        const entry = compensation.get(i) ?? { kind: "unchanged" }
+        const file = actions[i].item.path
+        if (entry.kind === "rolledBack") rolledBack.push(file)
+        else if (entry.kind === "unchanged") unchanged.push(file)
+        else rollbackFailed.push({ path: file, ...entry.failure })
+      }
+      const remainingApplied = selected.filter((item) => item.fate === "applied").map((item) => item.path)
+      const reverted = selected.filter((item) => item.fate === "reverted").map((item) => item.path)
+      const unknown = selected.filter((item) => item.fate === "unknown").map((item) => item.path)
+      if (reverted.length > 0 || unknown.length > 0) await saveOp(op)
+      const retryCommand = `/x2-undo ${id}${fileArg !== undefined ? ` ${quoteArg(fileArg)}` : ""}${all ? " --all" : ""}${allowDelete ? " --delete" : ""}`
+      return formatRevertFailure({
+        id,
+        retryCommand,
+        failed,
+        rolledBack,
+        unchanged,
+        rollbackFailed,
+        notes,
+        remainingApplied,
+        reverted,
+        unknown,
+      })
     }
 
     const undoCommand = async (input) => {
@@ -522,7 +708,7 @@ export default {
       const allowDelete = args.includes("--delete")
       const positional = args.filter((arg) => arg !== "--all" && arg !== "--delete")
       if (positional.length === 0) return "usage: /x2-undo <id> [file] [--all] [--delete]"
-      return revertOperation(positional[0], positional[1], { all, allowDelete, sessionID: input.sessionID })
+      return enqueueRevert(() => revertOperation(positional[0], positional[1], { all, allowDelete, sessionID: input.sessionID }))
     }
 
     const onBefore = async (event) => {
