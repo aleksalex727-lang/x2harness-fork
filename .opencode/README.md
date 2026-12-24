@@ -29,10 +29,16 @@
 с заранее выделенным `opID`, `pid`/`token` и before-снимками; `execute.after` сохраняет `op` и
 только после этого удаляет намерение. При крахе recovery сверяет заброшенное намерение с диском
 (проверка живого pid/token/TTL, skip-обработка) и записывает реально изменённые файлы под тем же
-`opID` без изменения ФС; в списке — `last recovery: unfinished operation intent ...`, при
-восстановлении ≥1 операции ещё `  next: /x2-changes all:true`, по операции — stderr-warn. При
-переполнении `maxOperations` эвикция выполняется **после** успешного сохранения новой записи
-(сбой эвикции — `operation eviction failed`, `evicted` растёт только по успешным удалениям).
+`opID` без изменения ФС; в списке — `last recovery: unfinished operation intent ...`, по операции
+— stderr-warn. Note восстановления ≥1 операции хранит `opIDs` и гасится (`reconcileLastRecoveryLocked`
+в `/x2-undo` и проверка в списке) только когда все связанные операции загружены и у всех файлов
+`fate === "reverted"`; `applied`, `unknown`, вытесненная операция или ошибка чтения note не гасят;
+при повторном recovery `opIDs` объединяются, `N` пересчитывается. В своей сессии (`all:false`)
+note с `opIDs` видна при наличии своей связанной операции или при неполной загрузке (консервативно),
+а `  next: /x2-changes all:true` печатается только при `all:false`. Заметки `skipped`/`unreadable`
+и старые `meta` без `opIDs` печатаются по-прежнему. При переполнении `maxOperations` эвикция
+выполняется **после** успешного сохранения новой записи (сбой эвикции — `operation eviction failed`,
+`evicted` растёт только по успешным удалениям; вытеснение outbox в `evicted` не входит).
 Для существовавших файлов сохраняется
 `modeBefore` (`mode & 0o777`) и восстанавливается при успешном откате (включая удалённые); старые
 записи без поля и нечисловое значение откатываются с режимом по умолчанию. Preflight снимает базовый
@@ -62,27 +68,45 @@
 (`journalLockPath` по `sha256(realRoot)`, stale по мёртвому PID или `lockStaleMs`): при занятом lock
 `/x2-undo` ждёт `lockTimeoutMs` и отвечает `journal busy: ...; no files changed; retry`, при ошибке
 доступа — `journal lock failed: ...; no files changed` + `next:`. Read-only `list`/`diff` не ждут и не
-отказывают: при свободном lock запускают crash-recovery, при занятом/недоступном читают сохранённое
-состояние с `warning: journal may be stale (...; recovery deferred)`. Recovery по `tx` при старте или
-доступном lock сверяет судьбы с диском без изменения ФС, показывает `last recovery: ...; files were
-not changed; no automatic undo` с фактическим `next:`, пометками `(recovered now)`/`(as recorded)` и
-`(restored by recovery)` у операции; очищается после отката операции. Разбор `tx` толерантен:
-недостающие/повреждённые поля `op` и `files` восстанавливаются из `tx.op` с пометкой
-`(restored by recovery)`, при полной непригодности данных — прежняя note-строка
+отказывают: при свободном lock запускают crash-recovery и drain outbox, при занятом/недоступном
+читают сохранённое состояние с `warning: journal may be stale (...; recovery deferred)`. Recovery по
+`tx` при старте или доступном lock сверяет судьбы с диском без изменения ФС, показывает
+`last recovery: ...; files were not changed; no automatic undo` с фактическим `next:`, пометками
+`(recovered now)`/`(as recorded)` и `(restored by recovery)` у операции; очищается после отката
+операции. Разбор `tx` толерантен, `path` строго непустая строка: недостающие/повреждённые поля `op`
+и `files` восстанавливаются из `tx.op` с пометкой `(restored by recovery)`, пустой/нестроковый
+`path` не образует файл, при полной непригодности данных — прежняя note-строка
 `unfinished revert intent unreadable (tx); state not changed` без изменения ФС. При недоступном lock
-`persistOp`/`recordSkip` fail-open с stderr-warn и счётчиком `unrecorded: N (journal lock
-unavailable; operations/skip not recorded)` в списке (до рестарта процесса).
-Остаточные границы: `unrecorded` живёт до рестарта, lock и `pending`-намерение не гарантированы на
-сетевых ФС и при переиспользовании PID, `modeBefore` хранит только `mode & 0o777` (без владельца,
-ACL, xattr, special bits; внешний `chmod` до preflight не считается расхождением, а в окне
-`execute.before..execute.after` режим не сверяется; для legacy без `modeBefore` режим `before` в
-компенсации не проверяется), CAS-проход до первой мутации и ENOENT-ретрай lock не имеют
+(`JournalLockError`) `persistOp`/`recordSkip` fail-open без ломания инструмента: событие пишется без
+lock в durable outbox `x2-change-journal:outbox:<eventID>` (`op`: `eventID = op.id`, `{id, kind:
+"op", sessionID, at, op}`; `skip`: `{id, kind: "skip", sessionID, at, reason}`); при сбое записи
+ключа — `warn` и событие с payload в `memoryOutbox` процесса. При следующем успешном захвате lock
+(мутация, `/x2-undo`, доступный lock у `list`/`diff`) `drainOutboxLocked` (best-effort) применяет
+сначала durable-события, затем `memoryOutbox` по возрастанию `at` (`op` идемпотентен по
+существующему `op.id`, `skip` at-least-once) и удаляет ключи/записи. Outbox ограничен
+`maxOperations`: вытесненные старые события считаются по сессии в памяти (`outboxDropped`) и
+показываются в строке `unrecorded` как `; K dropped at limit` (плюс stderr-warn, в `meta.evicted`
+не входят). `list` печатает раздельно `unrecorded: N (this session|all sessions; deferred until the
+journal lock and storage are available[; K dropped at limit])` (durable) и
+`unrecorded (memory): M (this session|all sessions; storage write failed; lost on restart)` (только
+при `M > 0`); без `all` — только своя сессия, с `all:true` — все сессии, при нуле строки нет.
+При `enabled=false` на `setup` до регистрации команд best-effort без lock чистятся только заведомо
+брошенные `pending:*` (мёртвый pid, свой pid с чужим токеном, либо нет валидного pid и старше
+`PENDING_TTL_MS`); живые чужие интенты и `tx` не трогаются, lock/recovery/outbox не активируются,
+команды отвечают `journal: disabled (...)`, а после повторного включения брошенные намерения не
+восстанавливаются как операция.
+Остаточные границы: durable outbox переживает рестарт, но `memoryOutbox` (события при сбое записи
+ключа) и `outboxDropped` (вытесненные по `maxOperations`) теряются при рестарте; два процесса могут
+коротко превысить предел outbox; `skip`-drain at-least-once; lock и `pending`-намерение не
+гарантированы на сетевых ФС и при переиспользовании PID, `modeBefore` хранит только `mode & 0o777`
+(без владельца, ACL, xattr, special bits; внешний `chmod` до preflight не считается расхождением, а
+в окне `execute.before..execute.after` режим не сверяется; для legacy без `modeBefore` режим `before`
+в компенсации не проверяется), CAS-проход до первой мутации и ENOENT-ретрай lock не имеют
 детерминированного теста инъекции, при крахе после записи ФС `pending`-recovery сохраняет
-`outcome: "applied"`, а при сбое `storage.set` на `execute.before` намерение не пишется,
-при `enabled=false` lock/recovery/`pending`/`unrecorded` не работают (старые `pending` могут
-восстановиться после повторного включения в пределах TTL/liveness), реакция на реальный новый
-upstream-тег не проверялась. Вывод команд идёт через `ctx.session.synthetic(..., resume:false)`,
-не будя модель.
+`outcome: "applied"`, а при сбое `storage.set` на `execute.before` намерение не пишется;
+`last recovery` с `opIDs` не пересчитывает текст `(N operation(s))` при частичном undo; один сервер
+на workspace; реакция на реальный новый upstream-тег не проверялась. Вывод команд идёт через
+`ctx.session.synthetic(..., resume:false)`, не будя модель.
 
 Безопасные дефолты не меняют поведение текущих сессий (кроме добавления локального tool `code_search`);
 включай нужные механики в изолированном контуре (`opencode-x2harness`) через env или опции плагина.

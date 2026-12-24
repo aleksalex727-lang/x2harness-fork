@@ -16,14 +16,28 @@ import os from "node:os"
 import path from "node:path"
 
 const OP_PREFIX = "x2-change-journal:op:"
+const OUTBOX_PREFIX = "x2-change-journal:outbox:"
 const PENDING_PREFIX = "x2-change-journal:pending:"
 const META_KEY = "x2-change-journal:meta"
 const TX_KEY = "x2-change-journal:tx"
+const RECONCILED_NOTE_PREFIX = "unfinished operation intent reconciled in journal"
 const WATCHED = new Set(["write", "edit", "patch"])
 const SCAN_LIMIT = 100
 const PENDING_MAX = 64
 const PENDING_TTL_MS = 60_000
 const SKIP_REASONS = new Set(["unreadable", "binary", "too large", "symlink", "outside workspace"])
+
+/**
+ * @typedef {{
+ *   id: string,
+ *   kind: "op" | "skip",
+ *   sessionID: string,
+ *   at: number,
+ *   op?: object,
+ *   reason?: string,
+ * }} OutboxEvent
+ */
+/** @typedef {{key: string, value: OutboxEvent}} OutboxEntry */
 
 let lockSeq = 0
 
@@ -199,6 +213,38 @@ function isRecord(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value))
 }
 
+/**
+ * @param {unknown} pid
+ * @returns {boolean}
+ */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return !(error && typeof error === "object" && "code" in error && error.code === "ESRCH")
+  }
+}
+
+/**
+ * @param {unknown} intent
+ * @param {string | null} currentToken
+ * @returns {boolean}
+ */
+function isAbandonedPendingIntent(intent, currentToken) {
+  if (!isRecord(intent)) return true
+  const at = intent.at
+  const validPid = Number.isInteger(intent.pid) && intent.pid > 0
+  const validToken = typeof intent.token === "string" && intent.token !== ""
+  if (validToken && currentToken !== null && intent.token === currentToken) return false
+  if (validPid) {
+    if (intent.pid === process.pid) return true
+    return !isPidAlive(intent.pid)
+  }
+  return Date.now() - (Number.isFinite(at) ? at : 0) > PENDING_TTL_MS
+}
+
 /** @param {unknown} value @returns {value is string} */
 function isNonEmptyString(value) {
   return typeof value === "string" && value !== ""
@@ -263,7 +309,7 @@ function recoveryFileEntries(value) {
   /** @type {Record<string, unknown>[]} */
   const entries = []
   for (const item of value) {
-    if (isRecord(item) && typeof item.path === "string") entries.push(item)
+    if (isRecord(item) && typeof item.path === "string" && item.path !== "") entries.push(item)
   }
   return entries
 }
@@ -844,6 +890,39 @@ export default {
     const disabledMessage = () => "journal: disabled (set X2_CHANGE_JOURNAL=1 or options.enabled: true)"
     const warn = (reason) => console.warn(`[x2-change-journal] ${reason}; continuing fail-open`)
 
+    if (!enabled) {
+      try {
+        let after
+        for (;;) {
+          const page = await ctx.storage.scan({
+            prefix: PENDING_PREFIX,
+            ...(after === undefined ? {} : { after }),
+            limit: SCAN_LIMIT,
+          })
+          const batch = page?.entries ?? []
+          for (const entry of batch) {
+            let raw
+            try {
+              raw = await ctx.storage.get(entry.key)
+            } catch {
+              warn("storage read failed")
+              continue
+            }
+            if (!isAbandonedPendingIntent(raw, null)) continue
+            try {
+              await ctx.storage.remove(entry.key)
+            } catch {
+              warn("pending intent cleanup failed")
+            }
+          }
+          if (batch.length === 0 || page?.next === undefined) break
+          after = page.next
+        }
+      } catch {
+        warn("storage scan failed")
+      }
+    }
+
     const maxFileBytes = positiveIntOption(options, "maxFileBytes", 262144)
     const maxOperations = positiveIntOption(options, "maxOperations", 50)
     const maxDiffLines = positiveIntOption(options, "maxDiffLines", 200)
@@ -890,6 +969,11 @@ export default {
 
     let counter = 0
     const nextID = () => `chg_${Date.now().toString(36)}${process.pid.toString(36)}_${++counter}`
+    const nextSkipID = () => `skip_${Date.now().toString(36)}${process.pid.toString(36)}_${++counter}`
+    /** @type {OutboxEvent[]} */
+    const memoryOutbox = []
+    /** @type {Map<string, number>} */
+    const outboxDropped = new Map()
     const pending = new Map()
     const prunePending = (now) => {
       for (const [key, entry] of pending) {
@@ -899,7 +983,6 @@ export default {
     }
     let journalTail = Promise.resolve()
     const pendingToken = `${process.pid}_${Date.now()}_${++lockSeq}`
-    let unrecorded = 0
 
     const enqueue = (task) => {
       const next = journalTail.then(task, task)
@@ -935,16 +1018,6 @@ export default {
         return { ok: true, raw, pid: null }
       }
       return { ok: true, raw, pid: null }
-    }
-
-    const isPidAlive = (pid) => {
-      if (!Number.isInteger(pid) || pid <= 0) return false
-      try {
-        process.kill(pid, 0)
-        return true
-      } catch (error) {
-        return !(error && typeof error === "object" && "code" in error && error.code === "ESRCH")
-      }
     }
 
     const clearStaleLock = (expectedRaw) => {
@@ -1079,27 +1152,11 @@ export default {
     const removePendingIntent = (eventID) => removePendingIntentByKey(pendingIntentPath(eventID))
 
     /**
-     * @param {object} intent
-     * @returns {boolean}
-     */
-    const isAbandonedIntent = (intent) => {
-      const at = intent.at
-      const validPid = Number.isInteger(intent.pid) && intent.pid > 0
-      const validToken = typeof intent.token === "string" && intent.token !== ""
-      if (validToken && intent.token === pendingToken) return false
-      if (validPid) {
-        if (intent.pid === process.pid) return true
-        return !isPidAlive(intent.pid)
-      }
-      return Date.now() - (Number.isFinite(at) ? at : 0) > PENDING_TTL_MS
-    }
-
-    /**
      * @param {boolean} txWroteRecovery
-     * @returns {Promise<{restored: number, skipped: number, unreadable: number, note: string | null, pendingSave: boolean}>}
+     * @returns {Promise<{restored: number, skipped: number, unreadable: number, note: string | null, pendingSave: boolean, opIDs: string[]}>}
      */
     const recoverPendingLocked = async (txWroteRecovery) => {
-      const result = { restored: 0, skipped: 0, unreadable: 0, note: null, pendingSave: false }
+      const result = { restored: 0, skipped: 0, unreadable: 0, note: null, pendingSave: false, opIDs: [] }
       let keys
       try {
         keys = []
@@ -1128,7 +1185,7 @@ export default {
           result.unreadable++
           continue
         }
-        if (raw && typeof raw === "object" && !isAbandonedIntent(raw)) continue
+        if (raw && typeof raw === "object" && !isAbandonedPendingIntent(raw, pendingToken)) continue
         const intent = raw && typeof raw === "object" ? raw : null
         if (!intent || typeof intent.opID !== "string" || !intent.opID || !Array.isArray(intent.targets)) {
           await removePendingIntentByKey(key)
@@ -1206,6 +1263,7 @@ export default {
           await removePendingIntentByKey(key)
           console.warn(`[x2-change-journal] recovered unfinished operation ${op.id} after crash`)
           result.restored++
+          result.opIDs.push(op.id)
         } else {
           result.pendingSave = true
           console.warn("[x2-change-journal] journal entry not saved; will reconcile on next access")
@@ -1214,7 +1272,7 @@ export default {
       if (result.pendingSave) {
         result.note = null
       } else if (result.restored > 0) {
-        result.note = `unfinished operation intent reconciled in journal; files were not changed; no automatic undo (${result.restored} operation(s))`
+        result.note = reconciledNote(result.opIDs.length)
       } else if (result.skipped > 0) {
         result.note = `unfinished operation intent skipped; files were not changed (${result.skipped} intent(s)); see last skip`
       } else if (result.unreadable > 0) {
@@ -1224,7 +1282,35 @@ export default {
       }
       if (result.note && !txWroteRecovery) {
         const meta = await readMetaLocked()
-        await writeMetaLocked({ ...meta, lastRecovery: { note: result.note } })
+        if (result.restored > 0) {
+          const previous =
+            typeof meta.lastRecovery?.note === "string" && meta.lastRecovery.note.startsWith(RECONCILED_NOTE_PREFIX)
+              ? linkedRecoveryIDs(meta.lastRecovery)
+              : []
+          const merged = [...previous]
+          const seen = new Set(previous)
+          for (const id of result.opIDs) {
+            if (!seen.has(id)) {
+              seen.add(id)
+              merged.push(id)
+            }
+          }
+          let unresolved = 0
+          for (const id of merged) {
+            let linked
+            try {
+              linked = await ctx.storage.get(`${OP_PREFIX}${id}`)
+            } catch {
+              warn("storage read failed")
+              unresolved++
+              continue
+            }
+            if (!isFullyReverted(linked)) unresolved++
+          }
+          await writeMetaLocked({ ...meta, lastRecovery: { note: reconciledNote(unresolved), opIDs: merged } })
+        } else {
+          await writeMetaLocked({ ...meta, lastRecovery: { note: result.note } })
+        }
       }
       return result
     }
@@ -1260,6 +1346,7 @@ export default {
         if (!acquired.ok) throw new JournalLockError(acquired.kind, acquired.cause)
         try {
           const recovery = await recoverWithSoftFailure()
+          await drainOutboxLocked()
           return await task({ recovery })
         } finally {
           releaseJournalLock(acquired.token)
@@ -1277,6 +1364,7 @@ export default {
         if (acquired.ok) {
           try {
             const recovery = await recoverWithSoftFailure()
+            await drainOutboxLocked()
             return await task({ staleReason: null, recovery })
           } finally {
             releaseJournalLock(acquired.token)
@@ -1311,6 +1399,20 @@ export default {
       }
     }
 
+    /** @param {object} lastRecovery @returns {string[]} */
+    const linkedRecoveryIDs = (lastRecovery) =>
+      Array.isArray(lastRecovery?.opIDs)
+        ? lastRecovery.opIDs.filter((id) => typeof id === "string" && id !== "")
+        : []
+
+    /** @param {unknown} op @returns {boolean} */
+    const isFullyReverted = (op) =>
+      Boolean(op && typeof op === "object" && Array.isArray(op.files) && op.files.every((f) => f && f.fate === "reverted"))
+
+    /** @param {number} count */
+    const reconciledNote = (count) =>
+      `${RECONCILED_NOTE_PREFIX}; files were not changed; no automatic undo (${count} operation(s))`
+
     const scanOpsLocked = async () => {
       try {
         const entries = []
@@ -1333,17 +1435,76 @@ export default {
       }
     }
 
-    const reportLockUnavailable = () => {
-      unrecorded++
-      console.warn("[x2-change-journal] journal lock unavailable; operation not recorded")
+    /** @returns {Promise<OutboxEntry[]>} */
+    const scanOutboxEvents = async () => {
+      try {
+        const entries = []
+        let after
+        for (;;) {
+          const page = await ctx.storage.scan({
+            prefix: OUTBOX_PREFIX,
+            ...(after === undefined ? {} : { after }),
+            limit: SCAN_LIMIT,
+          })
+          const batch = page?.entries ?? []
+          entries.push(...batch)
+          if (batch.length === 0 || page?.next === undefined) break
+          after = page.next
+        }
+        return entries
+          .filter((entry) => {
+            const value = entry?.value
+            return (
+              value &&
+              typeof value === "object" &&
+              typeof value.id === "string" &&
+              (value.kind === "op" || value.kind === "skip") &&
+              typeof value.sessionID === "string" &&
+              typeof value.at === "number"
+            )
+          })
+          .sort((a, b) => a.value.at - b.value.at || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      } catch {
+        warn("outbox scan failed")
+        return []
+      }
     }
 
+    /** @param {OutboxEvent} event @returns {Promise<void>} */
+    const queueUnrecorded = async (event) => {
+      let stored = false
+      try {
+        await ctx.storage.set(`${OUTBOX_PREFIX}${event.id}`, event)
+        stored = true
+      } catch {
+        warn("outbox storage write failed")
+        memoryOutbox.push(event)
+      }
+      if (!stored) return
+      const events = await scanOutboxEvents()
+      const excess = Math.max(0, events.length - maxOperations)
+      for (let i = 0; i < excess; i++) {
+        const oldest = events[i]
+        try {
+          await ctx.storage.remove(oldest.key)
+          const sessionID = typeof oldest.value.sessionID === "string" ? oldest.value.sessionID : "unknown"
+          outboxDropped.set(sessionID, (outboxDropped.get(sessionID) ?? 0) + 1)
+          warn(`outbox event dropped at limit: ${oldest.value.id}`)
+        } catch {
+          warn("outbox eviction failed")
+        }
+      }
+    }
+
+    /** @param {string} reason @returns {Promise<boolean>} */
     const recordSkipLocked = async (reason) => {
       try {
         const meta = await readMetaLocked()
         await ctx.storage.set(META_KEY, { ...meta, skipped: meta.skipped + 1, lastSkip: reason })
+        return true
       } catch {
         warn("storage write failed")
+        return false
       }
     }
 
@@ -1370,6 +1531,42 @@ export default {
       } catch {
         warn("storage write failed")
         return false
+      }
+    }
+
+    /**
+     * @typedef {{key: string | null, event: OutboxEvent}} DrainItem
+     */
+
+    /** @returns {Promise<void>} */
+    const drainOutboxLocked = async () => {
+      /** @type {DrainItem[]} */
+      const items = [
+        ...(await scanOutboxEvents()).map((entry) => ({ key: entry.key, event: entry.value })),
+        ...[...memoryOutbox]
+          .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+          .map((event) => ({ key: null, event })),
+      ]
+      for (const { key, event } of items) {
+        try {
+          /** @type {boolean} */
+          let ok
+          if (event.kind === "op") {
+            const existing = await ctx.storage.get(`${OP_PREFIX}${event.id}`)
+            ok = existing && typeof existing === "object" ? true : await persistOpLocked(event.op)
+          } else {
+            ok = await recordSkipLocked(event.reason)
+          }
+          if (!ok) break
+          if (key !== null) await ctx.storage.remove(key)
+          else {
+            const index = memoryOutbox.indexOf(event)
+            if (index >= 0) memoryOutbox.splice(index, 1)
+          }
+        } catch {
+          warn("outbox drain failed")
+          break
+        }
       }
     }
 
@@ -1473,17 +1670,40 @@ export default {
     /** @param {{id: string, files: Array<{fate: string}>}} op */
     const reconcileLastRecoveryLocked = async (op) => {
       const meta = await readMetaLocked()
-      if (meta.lastRecovery?.opID !== op.id) return
+      const lastRecovery = meta.lastRecovery
+      if (!lastRecovery || typeof lastRecovery !== "object") return
+      if (lastRecovery.opID === op.id) {
+        const nextMeta = { ...meta }
+        delete nextMeta.lastRecovery
+        const counts = countFates(op.files)
+        if (counts.applied > 0) {
+          nextMeta.lastRecovery = {
+            opID: op.id,
+            ...counts,
+            ...(lastRecovery.asRecorded ? { asRecorded: true } : {}),
+          }
+        }
+        await writeMetaLocked(nextMeta)
+        return
+      }
+      const linkedIDs = linkedRecoveryIDs(lastRecovery)
+      if (linkedIDs.length === 0 || !linkedIDs.includes(op.id)) return
+      for (const id of linkedIDs) {
+        let linked
+        try {
+          linked = await ctx.storage.get(`${OP_PREFIX}${id}`)
+        } catch {
+          warn("storage read failed")
+          return
+        }
+        if (!linked || typeof linked !== "object" || !Array.isArray(linked.files)) {
+          warn("linked operation unavailable")
+          return
+        }
+        if (!linked.files.every((item) => item && item.fate === "reverted")) return
+      }
       const nextMeta = { ...meta }
       delete nextMeta.lastRecovery
-      const counts = countFates(op.files)
-      if (counts.applied > 0) {
-        nextMeta.lastRecovery = {
-          opID: op.id,
-          ...counts,
-          ...(meta.lastRecovery.asRecorded ? { asRecorded: true } : {}),
-        }
-      }
       await writeMetaLocked(nextMeta)
     }
 
@@ -1492,17 +1712,20 @@ export default {
       try {
         return await withJournalLock(() => persistOpLocked(op))
       } catch (error) {
-        if (error instanceof JournalLockError) reportLockUnavailable()
+        if (error instanceof JournalLockError)
+          await queueUnrecorded({ id: op.id, kind: "op", sessionID: op.sessionID, at: Date.now(), op })
         else warn("storage write failed")
         return false
       }
     }
 
-    const recordSkip = async (reason) => {
+    /** @param {string} reason @param {string} sessionID @returns {Promise<void>} */
+    const recordSkip = async (reason, sessionID) => {
       try {
         await withJournalLock(() => recordSkipLocked(reason))
       } catch (error) {
-        if (error instanceof JournalLockError) reportLockUnavailable()
+        if (error instanceof JournalLockError)
+          await queueUnrecorded({ id: nextSkipID(), kind: "skip", sessionID, at: Date.now(), reason })
         else warn("storage write failed")
       }
     }
@@ -1512,14 +1735,34 @@ export default {
 
     /** @param {string} sessionID @param {boolean} all @param {"busy" | "lock failed" | null} staleReason @param {RecoveryInfo | null} [recoveryInCall] */
     const formatList = async (sessionID, all, staleReason, recoveryInCall) => {
-      const [list, meta] = await Promise.all([scanOpsLocked(), readMetaLocked()])
+      const [list, meta, outboxEvents] = await Promise.all([scanOpsLocked(), readMetaLocked(), scanOutboxEvents()])
       const shown = all ? list : list.filter((op) => op.sessionID === sessionID)
+      const scopeMatches = (session) => all === true || session === sessionID
+      const durable = outboxEvents.filter((entry) => scopeMatches(entry.value.sessionID))
+      let dropped = 0
+      for (const [session, count] of outboxDropped) {
+        if (scopeMatches(typeof session === "string" ? session : "unknown")) dropped += count
+      }
+      const memoryEvents = memoryOutbox.filter((event) => scopeMatches(event.sessionID))
       const lastRecovery = meta.lastRecovery
       const recoveryLines = []
       if (lastRecovery?.note) {
-        recoveryLines.push(`last recovery: ${lastRecovery.note}`)
-        if (String(lastRecovery.note).startsWith("unfinished operation intent reconciled in journal")) {
-          recoveryLines.push("  next: /x2-changes all:true")
+        const note = String(lastRecovery.note)
+        const opIDs = linkedRecoveryIDs(lastRecovery)
+        let visible = true
+        if (opIDs.length > 0) {
+          const byId = new Map(list.map((item) => [item.id, item]))
+          const linkedOps = opIDs.map((id) => byId.get(id))
+          const allLoaded = linkedOps.every((item) => item !== undefined)
+          const allReverted = allLoaded && linkedOps.every((item) => isFullyReverted(item))
+          if (allReverted) visible = false
+          else if (all === false && allLoaded && linkedOps.every((item) => item.sessionID !== sessionID)) visible = false
+        }
+        if (visible) {
+          recoveryLines.push(`last recovery: ${note}`)
+          if (note.startsWith(RECONCILED_NOTE_PREFIX) && all === false) {
+            recoveryLines.push("  next: /x2-changes all:true")
+          }
         }
       } else if (lastRecovery?.opID && shown.some((op) => op.id === lastRecovery.opID)) {
         const op = shown.find((item) => item.id === lastRecovery.opID)
@@ -1543,7 +1786,16 @@ export default {
       const lines = [
         "journal: enabled",
         `operations: ${list.length}, skipped: ${meta.skipped}, evicted: ${meta.evicted}`,
-        ...(unrecorded > 0 ? [`unrecorded: ${unrecorded} (journal lock unavailable; operations/skip not recorded)`] : []),
+        ...(durable.length > 0 || dropped > 0
+          ? [
+              `unrecorded: ${durable.length} (${all ? "all sessions" : "this session"}; deferred until the journal lock and storage are available${dropped > 0 ? `; ${dropped} dropped at limit` : ""})`,
+            ]
+          : []),
+        ...(memoryEvents.length > 0
+          ? [
+              `unrecorded (memory): ${memoryEvents.length} (${all ? "all sessions" : "this session"}; storage write failed; lost on restart)`,
+            ]
+          : []),
         ...(meta.lastSkip ? [`last skip: ${meta.lastSkip}`] : []),
         ...recoveryLines,
         ...(recoveryInCall?.pendingSave
@@ -1846,7 +2098,7 @@ export default {
         target.skip = after.reason
       }
       if (skip || entry.targets.some((target) => target.skip)) {
-        await recordSkip(skip ?? entry.targets.find((target) => target.skip).skip)
+        await recordSkip(skip ?? entry.targets.find((target) => target.skip).skip, entry.sessionID)
         await removePendingIntent(event.id)
         return
       }
