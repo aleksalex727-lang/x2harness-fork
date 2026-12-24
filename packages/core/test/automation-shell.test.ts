@@ -268,6 +268,53 @@ it.live("uses the saved location after the creating session moves and pauses if 
   }),
 )
 
+it.live("honors shell.create.before hook wrapping the pinned automation command", () =>
+  Effect.gen(function* () {
+    const directory = AbsolutePath.make((yield* tmpdirScoped()).path)
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      location: { directory },
+      permissions: [{ action: "shell", resource: "*", effect: "allow" }],
+    })
+    const automations = yield* Automation.Service
+    const created = yield* automations.create({
+      name: "wrapped",
+      sessionID: session.id,
+      trigger,
+      action: { type: "shell", command: "echo automation-output" },
+    })
+    const seen: string[] = []
+    const instances = yield* Instance.Service
+    yield* Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("shell", "create.before", (input) =>
+        Effect.sync(() => {
+          seen.push(input.command)
+          input.command = "echo wrapped:; " + input.command
+        }),
+      )
+    }).pipe(instances.provide(session))
+
+    const database = yield* Database.Service
+    yield* database.db
+      .update(AutomationTable)
+      .set({ next_due_at: yield* Clock.currentTimeMillis })
+      .where(eq(AutomationTable.id, created.id))
+      .run()
+    yield* automations.tick
+    const ran = yield* automations
+      .get(created.id)
+      .pipe(
+        Effect.repeat({ until: (row) => row.lastOutput !== undefined, schedule: Schedule.spaced("10 millis") }),
+        Effect.timeout("10 seconds"),
+      )
+    expect(seen).toContain("echo automation-output")
+    expect(ran).toMatchObject({ lastOutcome: "fired" })
+    expect(ran.lastOutput).toContain("wrapped:")
+    expect(ran.lastOutput).toContain("automation-output")
+  }),
+)
+
 it.live("rejects a shell action that changes to a denied external directory", () =>
   Effect.gen(function* () {
     const directory = AbsolutePath.make((yield* tmpdirScoped()).path)

@@ -71,7 +71,7 @@ export const start = Effect.fnUntraced(function* (
     { command: action.command, cwd: directory, shell: program, metadata: { sessionID: owner.id } },
     (input) =>
       Effect.sync(() => {
-        // Hooks can set the environment, but the stored command and its working directory are fixed.
+        // Pin the stored command and its working directory before create.before hooks can wrap them.
         input.command = action.command
         input.cwd = directory
         input.shell = program

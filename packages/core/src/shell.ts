@@ -942,8 +942,8 @@ const layer = () =>
           shell: target.shell ?? input.shell ?? (yield* shell.resolve({ priority: "config" })),
           env: { ...baseEnv, ...NON_INTERACTIVE_ENV },
         }
-        yield* hooks.trigger("shell", "create.before", invocation)
         if (before) yield* before(invocation)
+        yield* hooks.trigger("shell", "create.before", invocation)
         if (target.local) invocation.cwd = path.resolve(cwdBase, invocation.cwd)
 
         const id = Shell.ID.ascending()
