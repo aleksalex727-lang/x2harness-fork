@@ -21,6 +21,7 @@
 | `plugins/x2-code-search.ts` | tool `code_search` на Ollama `bge-m3` (loopback-only, индекс в `ctx.storage`) | включён | `X2_CODE_SEARCH_DISABLED=1` выключает (если `options.enabled` не задан явно); опции `enabled`, `ollamaURL`, `model`, `root`, `chunkLines`, `chunkChars`, `overlapLines`, `maxFileBytes`, `batchSize`, `timeoutMs`, `excludeDirs`, `excludeFiles` |
 | `plugins/x2-summary-subagents.ts` | summary-only отчёты `<background-result kind="subagent">` через `session.hook("context")` | выключен | `X2_SUMMARY_SUBAGENTS=1`; опции `enabled` (строго boolean), `thresholdChars`, `maxSummaryChars`, `cacheEntries`, `model`, `prompt` |
 | `plugins/x2-change-journal.ts` | журнал правок `write`/`edit`/`patch`, read-only tool `x2_changes` (`list`/`diff`) и команды `/x2-changes`, `/x2-undo`; файловый lock, crash-recovery отката, CAS и `modeBefore` | выключен (`off`) | `X2_CHANGE_JOURNAL=1`; опции `enabled` (строго boolean, перекрывает env), `maxFileBytes=262144`, `maxOperations=50`, `maxDiffLines=200`, `lockTimeoutMs=2000`, `lockStaleMs=60000` (целые > 0); `X2_CHANGE_JOURNAL_LOCK_DIR` — каталог lock-файлов (дефолт `os.tmpdir()`); команды видны всегда и при `off` отвечают `journal: disabled (...)` |
+| `plugins/x2-telemetry.ts` | локальная allowlist-телеметрия сессий, вызовов, прав, shell и дельт стоимости в `telemetry-YYYY-MM-DD.jsonl` (редакция секретов до записи, fail-open, вне git) | `off` | `X2_TELEMETRY=1`; опции `enabled` (строго boolean, при `false`/string — no-op без валидации), `telemetryDir` (дефолт `$XDG_STATE_HOME/telemetry`, иначе `~/.local/state/oc-x2harness/telemetry`, override `X2_TELEMETRY_DIR`), `retentionDays=14`, `maxBytes=52428800` (целые > 0), `waveID` (`X2_WAVE_ID`, дефолт `null`), `approvalMode` (`X2_APPROVALS_MODE`, дефолт `"inherit"`), `sandboxMode` (`X2_SANDBOX_MODE`, дефолт `"off"`) |
 
 Журнал снимает before/after только для обычных UTF-8-файлов внутри workspace (без NUL, ≤ `maxFileBytes`),
 симлинки, бинарники, файлы вне workspace, слишком большие и нечитаемые (`unreadable`) файлы не
@@ -108,10 +109,34 @@ journal lock and storage are available[; K dropped at limit])` (durable) и
 на workspace; реакция на реальный новый upstream-тег не проверялась. Вывод команд идёт через
 `ctx.session.synthetic(..., resume:false)`, не будя модель.
 
+### `x2-telemetry`: опции и дефолты
+
+При `enabled !== true` плагин — no-op: хуки и подписка не регистрируются, каталог не создаётся, остальные
+опции не проверяются. При `enabled: true` некорректные опции отклоняют `setup` с именем опции.
+Слои: дефолт → env → `ctx.options`; `telemetryDir` по умолчанию `$XDG_STATE_HOME/telemetry`
+(иначе `~/.local/state/oc-x2harness/telemetry`), `retentionDays=14` дней, `maxBytes=52428800` байт —
+старые и лишние `telemetry-YYYY-MM-DD.jsonl` удаляются при старте. `waveID`, `approvalMode`, `sandboxMode`
+берутся из опций, иначе из `X2_WAVE_ID` / `X2_APPROVALS_MODE` / `X2_SANDBOX_MODE`, иначе `null` / `"inherit"` / `"off"`.
+Запись — только allowlist полей после редакции секретов; команды, вывод и содержимое файлов не пишутся;
+сбой записи даёт `console.warn` без прерывания инструмента. `session.usage.updated` накопительный, поэтому
+в `cost.usage` пишутся только дельты. Covered: `tool.call`, `session.start/end`, `permission.decision`,
+`shell.exec`, `cost.usage` (partial-границы и список непокрытого — `03_specs/telemetry.spec.md`,
+`07_reports/rea-round2.md` §3).
+
 Безопасные дефолты не меняют поведение текущих сессий (кроме добавления локального tool `code_search`);
 включай нужные механики в изолированном контуре (`opencode-x2harness`) через env или опции плагина.
 Слои опций: дефолт → env → `ctx.options`; строковые значения для boolean-опций не включают режим.
-Спеки — `03_specs/{approvals,sandbox,code-search,summary-only-subagents,change-journal}.spec.md`,
+Спеки — `03_specs/{approvals,sandbox,code-search,summary-only-subagents,change-journal,telemetry}.spec.md`,
 acceptance tests — `node --test 03_specs/acceptance/*.test.mjs` (включая live-загрузку в стоковый `opencode 2.6.7`).
 
 Skills: `skills/x2-safe-shell/`, `skills/x2-code-search/`, `skills/x2-subagent-brief/`.
+
+## «Вече» — многоголосый штурм
+
+Скилл `skills/x2-veche/` и команда `/veche <идея>` заменяют обычный brainstorming для подготовки
+волн и продуктов с развилками: бриф `00-brief.md` → независимые read-only роли
+(`agents/x2-veche-{advocate,skeptic,user-voice,builder}.md`) → синтез
+(`x2-veche-synthesizer`) → выбор владельца → red-team (`x2-veche-redteam`) → дизайн-док →
+одобрение → `writing-plans`. Артефакты — `07_reports/brainstorm/<slug>/`. Роли read-only
+(`edit`/`shell` deny), отчёты сохраняет оркестратор; дивергентные роли на `opencode-go/hy4-flash`,
+синтез и red-team — на `opencode-go/deepseek-v4.1-flash`.
