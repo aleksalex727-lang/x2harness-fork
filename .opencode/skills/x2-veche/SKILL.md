@@ -1,6 +1,6 @@
 ---
 name: x2-veche
-description: "Use when preparing a wave or product with real forks and cost of error: run a multi-voice council of isolated read-only subagents (brief → advocate/skeptic/user-voice/builder → synthesis → owner choice → red-team → design doc). Replaces plain brainstorming for wave and product preparation."
+description: "Use when preparing a wave or product with real forks and cost of error: run a multi-voice council of isolated read-only subagents (brief → advocate/skeptic/user-voice/builder → synthesis → chief-advisor recommendation (default model) → owner choice → red-team → design doc). Replaces plain brainstorming for wave and product preparation."
 ---
 
 # Вече — многоголосый штурм до рабочей концепции
@@ -28,11 +28,16 @@ description: "Use when preparing a wave or product with real forks and cost of e
   слов; red-team — до 500. Без лимита синтезатор утонет в воде.
 - **Модели по ролям.** Дивергентные роли — дешёвая быстрая модель (`opencode-go/hy4-flash`), синтез и
   red-team — сильная (`opencode-go/deepseek-v4.1-flash`). Это зафиксировано в frontmatter агентов.
+- **Главный советник — дефолтная модель.** После синтеза primary (дефолтная) модель сессии
+  дополняет каждый открытый вопрос владельцу рекомендацией: «Рекомендую: …», 1–2 основания и
+  главный риск/цена ошибки. Это совет, а не решение; выбор остаётся за владельцем. Советник — не
+  субагент, не дополнительный голос раунда 1 и не подменяет выбор владельца.
 - **Противоречия не сглаживаются.** Синтезатор обязан показать, кто с кем не согласен; «все правы» —
   запрещённый вывод.
 - **Артефакты** — в `07_reports/brainstorm/<slug>/` (slug — короткое имя идеи):
   `00-brief.md`, `01-advocate.md`, `01-skeptic.md`, `01-user-voice.md`, `01-builder.md`,
-  `02-synthesis.md`, `03-redteam.md`, `04-design.md`. При необходимости `01-prior-art.md`.
+  `02-synthesis.md` (включает «Рекомендации главного советника»), `03-redteam.md`, `04-design.md`.
+  При необходимости `01-prior-art.md`.
 - **Гигиена данных:** в бриф и отчёты не попадают секреты, ключи, содержимое чужих файлов и
   персональные данные; внешние факты — со ссылкой на источник, а не по памяти.
 
@@ -71,10 +76,19 @@ description: "Use when preparing a wave or product with real forks and cost of e
    делает, чем отличается, что придётся выбросить.
 4. Открытые вопросы, на которые может ответить только владелец.
 
+### Раунд 2.5 — рекомендация главного советника (primary, дефолтная модель)
+
+Роль исполняет дефолтная (primary) модель сессии, не отдельный субагент. Прочитай `00-brief.md`,
+все `01-*.md` и `02-synthesis.md`, допиши в `02-synthesis.md` раздел «Рекомендации главного
+советника»: к каждому открытому вопросу владельцу — «Рекомендую: …» с 1–2 основаниями и главным
+риском/ценой ошибки. Явно пометь, что это совет, финальное решение остаётся за владельцем. В
+сообщении владельцу вопросы идут в формате «вопрос → рекомендация главного советника → выбор
+владельца».
+
 ### Раунд 3 — выбор владельца
 
-Покажи владельцу краткий итог и путь к `02-synthesis.md`; спроси, какой вариант берём (или смесь).
-Зафиксируй выбор в `02-synthesis.md`. Без ответа дальше не идти.
+Покажи владельцу краткий итог, путь к `02-synthesis.md` и рекомендации главного советника; спроси,
+какой вариант берём (или смесь). Зафиксируй выбор в `02-synthesis.md`. Без ответа дальше не идти.
 
 ### Раунд 4 — red-team выбранного варианта
 
@@ -86,8 +100,8 @@ description: "Use when preparing a wave or product with real forks and cost of e
 
 1. Собери `04-design.md`: intent и why; цели/не-цели/анти-цели; ограничения; принятые решения
    владельца; выбранный вариант и «Best-solution check» (реальные альтернативы, почему выбор лучше,
-   что отброшено); поведение/контракты; ответы на red-team; критерии приёмки; открытые вопросы и что
-   осталось билдеру.
+   что отброшено); поведение/контракты; ответы на red-team; критерии приёмки; открытые вопросы
+   (с рекомендацией главного советника) и что осталось билдеру.
 2. Прогони проверку свежим билдером (субагент читает `04-design.md` и ищет пробелы); ответы,
    меняющие суть, вынеси владельцу одним сообщением, остальное реши и пометь как свой выбор.
 3. Покажи `04-design.md` владельцу. Только после явного «ок» вызывай `superpowers:writing-plans`
