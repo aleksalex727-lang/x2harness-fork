@@ -17,11 +17,35 @@
 | Плагин | Механика | Дефолт | Включение (слои: дефолт → env → `ctx.options`) |
 |---|---|---|---|
 | `plugins/x2-approvals.ts` | approvals-триада `suggest / auto-edit / full-auto` через `permission.evaluate` | `inherit` (no-op) | `X2_APPROVALS_MODE=<mode>`; опции `mode`, `agents` (включая `"inherit"`), `workspace`, `gatedActions`, `protectedResources` |
-| `plugins/x2-sandbox.ts` | shell в `bwrap` (ro-root, rw-workspace, tmpfs `/tmp`, сеть off, fail-closed без bwrap) | `off` | `X2_SANDBOX_MODE=bwrap`; опции `mode`, `bwrapPath`, `allowNetwork`, `workspace`, `extraWritable`, `tmpfs` (булевы — только boolean, `workspace=/` отклоняется fail-closed) |
+| `plugins/x2-sandbox.ts` | защищённый shell-канал в `bwrap` (`--die-with-parent --new-session --unshare-user --unshare-all --unshare-pid --as-pid-1 --cap-drop ALL --disable-userns --clearenv`, ro-root + встроенные маски секретов, rw-workspace, tmpfs `/tmp`, сеть `none`, probe/fail-closed 126) | `off` (в контуре обёрткой `X2_SANDBOX_MODE=bwrap`) | только host env ослабляет: `X2_SANDBOX_MODE=off\|bwrap`, `X2_SANDBOX_NETWORK=1` (`host`), `X2_BWRAP_PATH`, `X2_SANDBOX_WORKSPACE`, `X2_SANDBOX_EXTRA_WRITABLE`, `X2_SANDBOX_MASK_PATHS`; `ctx.options` только `mode:"bwrap"`, строго boolean `tmpfs`, additive `maskPaths` (breaking: `allowNetwork`, `extraWritable`, `workspace`, `bwrapPath` и `mode:"off"` при env `bwrap` игнорируются) |
 | `plugins/x2-code-search.ts` | tool `code_search` на Ollama `bge-m3` (loopback-only, индекс в `ctx.storage`) | включён | `X2_CODE_SEARCH_DISABLED=1` выключает (если `options.enabled` не задан явно); опции `enabled`, `ollamaURL`, `model`, `root`, `chunkLines`, `chunkChars`, `overlapLines`, `maxFileBytes`, `batchSize`, `timeoutMs`, `excludeDirs`, `excludeFiles` |
 | `plugins/x2-summary-subagents.ts` | summary-only отчёты `<background-result kind="subagent">` через `session.hook("context")` | выключен | `X2_SUMMARY_SUBAGENTS=1`; опции `enabled` (строго boolean), `thresholdChars`, `maxSummaryChars`, `cacheEntries`, `model`, `prompt` |
 | `plugins/x2-change-journal.ts` | журнал правок `write`/`edit`/`patch`, read-only tool `x2_changes` (`list`/`diff`) и команды `/x2-changes`, `/x2-undo`; файловый lock, crash-recovery отката, CAS и `modeBefore` | выключен (`off`) | `X2_CHANGE_JOURNAL=1`; опции `enabled` (строго boolean, перекрывает env), `maxFileBytes=262144`, `maxOperations=50`, `maxDiffLines=200`, `lockTimeoutMs=2000`, `lockStaleMs=60000` (целые > 0); `X2_CHANGE_JOURNAL_LOCK_DIR` — каталог lock-файлов (дефолт `os.tmpdir()`); команды видны всегда и при `off` отвечают `journal: disabled (...)` |
 | `plugins/x2-telemetry.ts` | локальная allowlist-телеметрия сессий, вызовов, прав, shell и дельт стоимости в `telemetry-YYYY-MM-DD.jsonl` (редакция секретов до записи, fail-open, вне git) | `off` | `X2_TELEMETRY=1`; опции `enabled` (строго boolean, при `false`/string — no-op без валидации), `telemetryDir` (дефолт `$XDG_STATE_HOME/telemetry`, иначе `~/.local/state/oc-x2harness/telemetry`, override `X2_TELEMETRY_DIR`), `retentionDays=14`, `maxBytes=52428800` (целые > 0), `waveID` (`X2_WAVE_ID`, дефолт `null`), `approvalMode` (`X2_APPROVALS_MODE`, дефолт `"inherit"`), `sandboxMode` (`X2_SANDBOX_MODE`, дефолт `"off"`) |
+
+### `x2-sandbox`: граница и миграция
+
+При `X2_SANDBOX_MODE=bwrap` хук `shell.create.before` оборачивает команду в `bwrap`: `--ro-bind / /`,
+`--bind <workspace> <workspace>`, `--tmpfs /tmp` (опция `tmpfs:false` убирает только его), затем
+**маски последними** (каталог → `--tmpfs`, файл → `--ro-bind /dev/null`). Встроенный список
+`DEFAULT_MASK_PATHS`: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker/config.json`,
+`~/.git-credentials`, `~/.netrc`, `~/.config/gh`, `~/.config/gcloud`, `~/.config/opencode`,
+`~/.config/oc-x2harness`, `~/.local/share/keyrings`; расширение — `X2_SANDBOX_MASK_PATHS`
+(colon-list) / `options.maskPaths` (только добавление, unmask нет). Пути канонизируются
+(`~`/`~/...`/абсолютные, `realpath`), конфликт с workspace/`extraWritable` и битый симлинк —
+fail-closed. Env: `--clearenv` + `--setenv` по закрытому allowlist (`PATH`, `HOME`, `LANG`, toolchain,
+префиксы `LC_`, `NVM_`, `BUN_`, `PNPM_`, `ANDROID_`) поверх deny-паттерна
+`TOKEN|SECRET|PASSWORD|...|AUTH|COOKIE|SESSION` и deny-списка (`SSH_AUTH_SOCK`, `BASH_ENV`,
+`ENV`, `NODE_OPTIONS`, `GIT_CONFIG_*`, `DATABASE_URL` и др.); маркер `X2_SANDBOX_MARKER=x2-sandbox:wrapped`
+защищает от двойной обёртки. Сеть: `none` по умолчанию, `X2_SANDBOX_NETWORK=1` → `--share-net` (`host`);
+неизвестное значение, отсутствие `bwrap` или сбой probe (5 с, очищенный env) дают отказ 126 без
+запуска команды. Миграция с breaking-опций `ctx.options`: `X2_SANDBOX_NETWORK=1`,
+`X2_SANDBOX_EXTRA_WRITABLE`, `X2_SANDBOX_WORKSPACE`, `X2_BWRAP_PATH`. Core-патч 13
+(`04_fork/packages/core/src/shell.ts`) фиксирует команду automation shell до `create.before`, чтобы
+обёртка не откатывалась. **Остаточная граница:** защищённый shell-канал (best-effort по внешним
+каналам) — файловые инструменты/LSP/MCP/Code Mode/webfetch, `--ro-bind / /` вне масок, hardlinks и
+копии в workspace, workspace-резидентный плагин/конфиг, seccomp/landlock и сетевой режим C не
+покрыты; подробности — `03_specs/sandbox.spec.md` и `07_reports/sandbox-inventory.md`.
 
 Журнал снимает before/after только для обычных UTF-8-файлов внутри workspace (без NUL, ≤ `maxFileBytes`),
 симлинки, бинарники, файлы вне workspace, слишком большие и нечитаемые (`unreadable`) файлы не
