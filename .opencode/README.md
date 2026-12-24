@@ -136,9 +136,11 @@ Skills: `skills/x2-safe-shell/`, `skills/x2-code-search/`, `skills/x2-subagent-b
 Скилл `skills/x2-veche/` и команда `/veche <идея>` заменяют обычный brainstorming для подготовки
 волн и продуктов с развилками: бриф `00-brief.md` → независимые read-only роли
 (`agents/x2-veche-{advocate,skeptic,user-voice,builder}.md`) → синтез
-(`x2-veche-synthesizer`) → рекомендация главного советника (primary/дефолтная модель;
-дописывает к каждому открытому вопросу «Рекомендую: …» с основаниями и риском) → выбор владельца →
-red-team (`x2-veche-redteam`) → дизайн-док →
-одобрение → `writing-plans`. Артефакты — `07_reports/brainstorm/<slug>/`. Роли read-only
+(`x2-veche-synthesizer`) → «Сводка голосов» (кто за что голосовал, кто против и почему, без
+сглаживания) и «Вопросы владельцу» с вариантами A/B/C, «Смесь» и «Свой вариант» → рекомендация
+главного советника (primary/дефолтная модель; к каждому вопросу «Рекомендую: …» с 1–2 основаниями и
+риском, это совет, а не решение; выбор остаётся за владельцем) → выбор владельца → red-team
+(`x2-veche-redteam`) → дизайн-док → одобрение → `writing-plans`. В Раунде 3 primary показывает
+полный финальный пакет в чате. Артефакты — `07_reports/brainstorm/<slug>/`. Роли read-only
 (`edit`/`shell` deny), отчёты сохраняет оркестратор; дивергентные роли на `opencode-go/hy4-flash`,
 синтез и red-team — на `opencode-go/deepseek-v4.1-flash`.
