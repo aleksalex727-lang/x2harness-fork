@@ -2293,6 +2293,138 @@ it.live(
     }),
 )
 
+it.live(
+  "Important 2b: interrupt before first summary call resets stale budget snapshot, after reserve uses current attempt",
+  () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 40_000 })
+      const sessionID = Session.ID.make("ses_lcm_interrupt_generation")
+      const session = yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + " generation-1"),
+        textAssistant(tokenText(40) + " generation-2"),
+        textUser(tokenText(40) + " generation-3"),
+      ]
+      yield* storeMessages(sessionID, messages)
+      summaryUsage = () => ({
+        inputTokens: 45_000,
+        outputTokens: 5_000,
+        nonCachedInputTokens: 25_000,
+        cacheReadInputTokens: 5_000,
+        cacheWriteInputTokens: 10_000,
+        reasoningTokens: 5_000,
+      })
+      const firstInput = SessionMessage.ID.create()
+      yield* Bus.Service.use((bus) =>
+        bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: firstInput }),
+      )
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({ reason: "manual", context: loaded(session, messages), inputID: firstInput }),
+        ).pipe(Effect.map((outcome) => outcome.status)),
+      ).toBe("failed")
+      const before = yield* SessionLcm.readDocument(sessionID)
+      const controlBefore = yield* SessionLcm.readControl(sessionID)
+      const staleStatus = yield* lcm.status(sessionID, messages, 40)
+      expect(staleStatus.metrics).toMatchObject({
+        billedTokensSpent: 45_000,
+        attempts: 1,
+        reason: "budget-exceeded",
+      })
+
+      // (a) Interrupt the next automatic compaction before its first summary call.
+      yield* resetFake()
+      const observed = yield* captureCompactionEvents()
+      const started = yield* Deferred.make<void>()
+      yield* Bus.Service.use((bus) =>
+        bus.subscribe(SessionEvent.Compaction.Started).pipe(
+          Stream.runForEach(() => Effect.sync(() => Deferred.doneUnsafe(started, Effect.void))),
+          Effect.forkScoped,
+        ),
+      )
+      yield* Effect.yieldNow
+      const earlyFiber = yield* SessionCompaction.Service.use((compaction) =>
+        compaction
+          .compact({
+            reason: "auto",
+            context: loaded(session, messages),
+            estimate: { measured: 200_000, estimated: 200_000 },
+          })
+          .pipe(Effect.forkChild({ startImmediately: true })),
+      )
+      yield* Deferred.await(started).pipe(Effect.timeout("2 seconds"))
+      expect(requests).toHaveLength(0)
+      const earlyExit = yield* Fiber.interrupt(earlyFiber).pipe(Effect.exit)
+      if (Exit.isFailure(earlyExit)) expect(Cause.hasInterruptsOnly(earlyExit.cause)).toBe(true)
+      yield* Effect.sleep("20 millis")
+      const earlyFailed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
+      expect(earlyFailed.metadata).toMatchObject({
+        reason: "interrupted",
+        billedTokens: 0,
+        billedTokensSpent: 0,
+        attempts: 0,
+        lcm: { billedTokens: 0, attempts: 0, reason: "interrupted" },
+      })
+      expect((yield* lcm.status(sessionID, messages, 40)).metrics).toMatchObject({
+        billedTokensSpent: 0,
+        attempts: 0,
+        reason: "interrupted",
+      })
+      expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+      expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+      expect(requests).toHaveLength(0)
+      expect(compactCalls).toBe(0)
+
+      // (b) Interrupt a later attempt after its reserve: only the current attempt's numbers appear.
+      yield* resetFake()
+      streamDelay = 200
+      const summaryStarted = yield* Deferred.make<void>()
+      onSummaryStart = () => {
+        Deferred.doneUnsafe(summaryStarted, Effect.void)
+      }
+      const lateFiber = yield* SessionCompaction.Service.use((compaction) =>
+        compaction
+          .compact({
+            reason: "auto",
+            context: loaded(session, messages),
+            estimate: { measured: 200_000, estimated: 200_000 },
+          })
+          .pipe(Effect.forkChild({ startImmediately: true })),
+      )
+      yield* Deferred.await(summaryStarted).pipe(Effect.timeout("2 seconds"))
+      const lateExit = yield* Fiber.interrupt(lateFiber).pipe(Effect.exit)
+      if (Exit.isFailure(lateExit)) expect(Cause.hasInterruptsOnly(lateExit.cause)).toBe(true)
+      yield* Effect.sleep("20 millis")
+      const currentReserve =
+        Math.ceil(
+          SessionLcm.estimateTextTokensModel(
+            requests[0]!.messages
+              .at(-1)!
+              .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+              .join("\n"),
+          ),
+        ) + 32_000
+      expect(currentReserve).toBeGreaterThan(30_000)
+      expect(currentReserve).not.toBe(45_000)
+      const lateFailed = observed.events.filter((event) => event.type === SessionEvent.Compaction.Failed.type).at(-1)!
+      expect(lateFailed.metadata).toMatchObject({
+        reason: "interrupted",
+        billedTokens: currentReserve,
+        billedTokensSpent: currentReserve,
+        attempts: 1,
+        lcm: { billedTokens: currentReserve, attempts: 1, reason: "interrupted" },
+      })
+      expect((yield* lcm.status(sessionID, messages, 40)).metrics).toMatchObject({
+        billedTokensSpent: currentReserve,
+        attempts: 1,
+        reason: "interrupted",
+      })
+      expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+      expect(compactCalls).toBe(0)
+    }),
+)
+
 it.effect("Minor 1: missing model limit reserves the transport fallback 32000 instead of summaryTokens", () =>
   Effect.gen(function* () {
     yield* resetFake()

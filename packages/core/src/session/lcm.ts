@@ -630,6 +630,8 @@ export type ExpandOutput = typeof ExpandOutput.Type
 
 export interface Interface extends State.Transformable<Editor> {
   readonly resolve: (sessionID?: Session.ID) => Effect.Effect<ResolvedConfig>
+  /** Binds the budget snapshot to a new compaction attempt before any summary call. */
+  readonly beginCompaction: (sessionID: Session.ID) => Effect.Effect<void>
   readonly lastCompactionMetrics: (sessionID: Session.ID) => Effect.Effect<CompactionBudgetSnapshot | undefined>
   readonly status: (sessionID: Session.ID, messages?: ReadonlyArray<SessionMessage.Info>, keepTokens?: number) => Effect.Effect<SessionLcmState.Status>
   readonly reset: (sessionID: Session.ID) => Effect.Effect<void>
@@ -1046,6 +1048,8 @@ export const layer = Layer.effect(
             const messages = yield* provideDb(loadSessionMessages(sessionID))
             const tokensWas = Token.estimate(messages.filter(isDisplayed).map(messageText).filter(Boolean).join("\n"))
             const messageById = new Map<string, SessionMessage.Info>(messages.map((message) => [message.id, message]))
+            // Bind the budget snapshot to this compaction attempt before any reserve; skipped runs leave it intact.
+            lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0 })
             const runBudget = createBudget(
               resolved.config.maxBilledTokens,
               (prompt) =>
@@ -1214,9 +1218,9 @@ export const layer = Layer.effect(
           }).pipe(
             Effect.onInterrupt(() =>
               Effect.sync(() => {
+                if (budget === undefined) return
                 const last = lastCompaction.get(input.sessionID)
-                if (last && (last.billedTokensSpent > 0 || last.attempts > 0))
-                  lastCompaction.set(input.sessionID, { ...last, reason: "interrupted" })
+                if (last) lastCompaction.set(input.sessionID, { ...last, reason: last.reason ?? "interrupted" })
               }),
             ),
             Effect.map(record),
@@ -1464,6 +1468,9 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       resolve,
+      // Provisional interrupted reason: record() replaces it with the real outcome; an early interrupt keeps it.
+      beginCompaction: (sessionID) =>
+        Effect.sync(() => lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })),
       lastCompactionMetrics: (sessionID) => Effect.sync(() => lastCompaction.get(sessionID)),
       status,
       reset,

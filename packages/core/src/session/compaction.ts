@@ -350,6 +350,7 @@ export const layer = Layer.effect(
             option: resolved.option,
           })
         } else if (resolved.engine === "lcm") {
+          yield* lcm.beginCompaction(context.session.id)
           lcmRunning.add(context.session.id)
           return yield* compactWithLcm(trigger, settings, lcm)
         }
