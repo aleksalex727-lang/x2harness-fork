@@ -23,6 +23,7 @@ import { Job } from "../job.js"
 import { Model } from "../model.js"
 import { State } from "../state.js"
 import { Token } from "../util/token.js"
+import { SessionAffinity } from "./affinity.js"
 import { SessionCompactionBackground } from "./compaction-background.js"
 import { SessionCompactionSubagents } from "./compaction-subagents.js"
 import type { SessionContext } from "./context.js"
@@ -527,13 +528,7 @@ export const layer = Layer.effect(
           )
         }
         return Effect.gen(function* () {
-          const message = SessionMessage.User.make({
-            id: SessionMessage.ID.create(),
-            type: "user",
-            text: input.prompt,
-            time: { created: DateTime.makeUnsafe(0) },
-          })
-          const prepared = yield* prepare(context, [message], input.summaryTokens)
+          const prepared = yield* prepareSummary(context, input.prompt, input.summaryTokens)
           // `summaryTokens` bounds the visible summary (prompt and validateSummary), not the completion limit:
           // a reasoning model spends part of maxTokens before any visible text, so the request keeps the
           // output limit sized by the compaction transport (reasoning and summary output have separate budgets).
@@ -1179,6 +1174,45 @@ export const layer = Layer.effect(
         webSocket,
         inputTokens: { measured: budget, estimated: 0 },
       })
+    }
+
+    /**
+     * The minimal request for an LCM summary: model, routing/auth hooks and output limit only. The session's tools
+     * and harness system/instruction scaffold (~11.5k tokens per call) are left out; `summaryPrompt` goes out as the
+     * single user message.
+     */
+    const prepareSummary = (context: SessionContext.Loaded, prompt: string, summaryTokens: number) => {
+      const affinity = SessionAffinity.get(context.session)
+      const base = ai.request({
+        model: context.model.model,
+        http: {
+          headers: {
+            "x-opencode-session-id": context.session.id,
+            ...(context.session.parentID ? { "x-opencode-parent-session-id": context.session.parentID } : {}),
+            "x-session-affinity": affinity,
+            "X-Session-Id": affinity,
+            ...(context.session.parentID ? { "x-parent-session-id": context.session.parentID } : {}),
+            "x-opencode-session": affinity,
+          },
+          fetch: context.model.fetch,
+        },
+        cache: context.model.cache?.ttl === undefined ? undefined : { ttl: context.model.cache.ttl },
+        maxTokens: SessionModelRequest.outputLimit(context.model.limit, {
+          measured: summaryTokens,
+          estimated: 0,
+        }),
+        messages: [Message.user(prompt)],
+      })
+      return requests.provider(
+        {
+          sessionID: context.session.id,
+          agent: context.agent.id,
+          model: context.model.ref,
+          kind: "compaction",
+        },
+        context.session.projectID,
+        base,
+      )
     }
 
     /** A request hook supplied the summary itself, so no model call happens. */

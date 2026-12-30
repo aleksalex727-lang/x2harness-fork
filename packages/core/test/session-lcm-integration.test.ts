@@ -3223,3 +3223,58 @@ it.live("P2.1: empty, invalid and call timeout yield distinct closed-set reasons
   }),
   { timeout: 10_000 },
 )
+
+it.effect("Slim summary requests carry no harness system scaffold or tools and still bill usage", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_slim_summary")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " slim-old-1"),
+      textAssistant(tokenText(40) + " slim-old-2"),
+      textUser(tokenText(40) + " slim-tail"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    const context = loaded(session, messages)
+    // The ordinary primary request still carries the full harness system prompt and tools.
+    const primary = yield* primaryMessages(context)
+    expect(primary.request.system.length).toBeGreaterThan(0)
+    expect(primary.request.tools.length).toBeGreaterThan(0)
+
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context, inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    expect(requests.length).toBeGreaterThan(0)
+    for (const request of requests) {
+      expect(request.system).toEqual([])
+      expect(request.tools).toEqual([])
+      expect(request.messages).toHaveLength(1)
+      const text = request.messages[0]!
+        .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n")
+      expect(text).toContain("Диапазон исходных id сообщений")
+      expect(text).toContain("slim-old-1")
+      expect(text).not.toContain("Session instructions")
+      expect(text).not.toContain("LCM test instructions")
+      expect(String(request.model.id)).toBe("lcm-summary-model")
+      expect(request.maxTokens).toBeGreaterThan(0)
+    }
+    // Every finish is billed into the compaction; the events carry no summary content.
+    const usageEvents = lcmEvents(yield* durableEvents(sessionID)).filter((event) => event.type === USAGE_TYPE)
+    expect(usageEvents.length).toBe(requests.length)
+    expect(usageEvents.every((event) => !("text" in event.data) && !("summary" in event.data))).toBe(true)
+    const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({
+      billedTokens: requests.length * 17,
+      billedTokensSpent: requests.length * 17,
+      attempts: requests.length,
+    })
+  }),
+)

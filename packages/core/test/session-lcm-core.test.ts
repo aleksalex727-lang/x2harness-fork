@@ -1245,4 +1245,26 @@ describe("SessionLcm L3 failure telemetry", () => {
       expect(JSON.stringify(counts)).not.toContain("SECRET")
     }
   })
+
+  test("default chunkTokens is 30_000 and yields fewer leaves with chronological provenance", () => {
+    expect(SessionLcm.DEFAULT_SETTINGS.chunkTokens).toBe(30_000)
+    const messages: SessionMessage.Info[] = Array.from({ length: 40 }, (_, index) =>
+      user(index + 1, `m${index} `.repeat(1600)),
+    )
+    const expectedIds = messages.slice(0, 39).map((message) => message.id)
+    const old = SessionLcm.planLeaves(messages, [], {}, 100, 10_000)
+    const current = SessionLcm.planLeaves(messages, [], {}, 100, SessionLcm.DEFAULT_SETTINGS.chunkTokens)
+    expect(old.chunks.length).toBeGreaterThan(current.chunks.length)
+    expect(current.chunks.length).toBeLessThanOrEqual(2)
+    expect(old.chunks.flatMap((chunk) => chunk.messageIds)).toEqual(expectedIds)
+    expect(current.chunks.flatMap((chunk) => chunk.messageIds)).toEqual(expectedIds)
+    expect(SessionLcm.planShadowLeaves(messages, SessionLcm.DEFAULT_SETTINGS.chunkTokens).length).toBeLessThan(
+      SessionLcm.planShadowLeaves(messages, 10_000).length,
+    )
+    expect(
+      SessionLcm.planShadowLeaves(messages, SessionLcm.DEFAULT_SETTINGS.chunkTokens).flatMap(
+        (chunk) => chunk.messageIds,
+      ),
+    ).toEqual(messages.map((message) => message.id))
+  })
 })

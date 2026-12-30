@@ -50,7 +50,7 @@ export const DEFAULT_CONTEXT_SCAFFOLD_TOKENS = 20_565
 
 export const DEFAULT_SETTINGS: Settings = {
   engine: "native",
-  chunkTokens: 10_000,
+  chunkTokens: 30_000,
   summaryTokens: 1_200,
   condenseFanIn: 4,
   softRatio: 0.75,

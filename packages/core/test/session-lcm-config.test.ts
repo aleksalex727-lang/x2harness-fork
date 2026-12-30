@@ -243,7 +243,7 @@ describe("SessionLcm.resolveConfig", () => {
     expect(resolved.warning).toBeUndefined()
     expect(resolved.config).toEqual({
       engine: "lcm",
-      chunkTokens: 10_000,
+      chunkTokens: 30_000,
       summaryTokens: 1_200,
       condenseFanIn: 4,
       softRatio: 0.75,
