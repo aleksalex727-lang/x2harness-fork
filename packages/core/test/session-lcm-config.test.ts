@@ -256,15 +256,25 @@ describe("SessionLcm.resolveConfig", () => {
       degradedStopConsecutive: 2,
       degradedWarnShare: 0.15,
       contextScaffoldTokens: 20_565,
-      maxBilledTokens: 175_000,
+      maxBilledTokens: 1_350_000,
       summaryConcurrency: 2,
-      maxCompactionMs: 180_000,
+      maxCompactionMs: 420_000,
       precompute: false,
       tailToolMaxAgeMessages: 0,
       tailToolMaxTokens: 0,
       tailReasoningMaxTokens: 0,
     })
     expect("keepTokens" in resolved.config).toBe(false)
+  })
+
+  test("D-035/Q26 defaults use 1_350_000 billed tokens and a 420_000 ms hard cap", () => {
+    expect(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens).toBe(1_350_000)
+    expect(SessionLcm.DEFAULT_SETTINGS.maxCompactionMs).toBe(420_000)
+    const resolved = SessionLcm.resolveConfig(SessionLcm.DEFAULT_SETTINGS, undefined, undefined)
+    expect(resolved.ok).toBe(true)
+    if (!resolved.ok) return
+    expect(resolved.config.maxBilledTokens).toBe(1_350_000)
+    expect(resolved.config.maxCompactionMs).toBe(420_000)
   })
 
   test("env invalid falls back to native with warning and beats mode/config", () => {

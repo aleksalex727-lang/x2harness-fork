@@ -228,7 +228,7 @@ describe("LCM precompute double-billing gate (Q18)", () => {
   it.effect("retry after a paid failure does not duplicate the already-paid attempt", () =>
     Effect.gen(function* () {
       yield* seedMessages(24)
-      const lcm = yield* configure({ precompute: true })
+      const lcm = yield* configure({ precompute: true, maxBilledTokens: 175_000 })
       const events = yield* captureCompactionEvents()
       let billed = 0
       const summarize: SessionLcm.SummaryCall = () =>

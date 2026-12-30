@@ -39,12 +39,14 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedStopConsecutive: PositiveInt.pipe(optional),
   degradedWarnShare: StopShare.pipe(optional),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
-  maxBilledTokens: PositiveInt.pipe(optional),
+  maxBilledTokens: PositiveInt.pipe(optional).annotate({
+    description: "Maximum billed tokens allowed for one LCM compaction (default: 1350000).",
+  }),
   summaryConcurrency: PositiveInt.pipe(optional).annotate({
     description: "Maximum number of independent LCM summary calls running at once (default: 2).",
   }),
   maxCompactionMs: PositiveInt.pipe(optional).annotate({
-    description: "Hard deadline for one LCM compaction in milliseconds (default: 180000).",
+    description: "Hard deadline for one LCM compaction in milliseconds (default: 420000).",
   }),
   precompute: Schema.Boolean.pipe(optional).annotate({
     description: "Allow idempotent deferred background LCM precompute (default: false; gated by double-billing test).",
