@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { createHash } from "node:crypto"
 import { Config } from "@opencode/core/config"
 import { ConfigNormalize } from "@opencode/core/config/normalize"
 import { ConfigObservers } from "@opencode/core/config/plugin/observers"
@@ -18,24 +19,11 @@ import { DateTime, Effect, Layer, Option, Schema } from "effect"
 import { testEffect } from "./lib/effect"
 import { host } from "./plugin/host"
 
-type PregradeApi = {
-  applyTailRule: (block: string, tailTexts: string[], rule: Record<string, number | string>) => string
-  gradeTailRule: (input: {
-    facts: Array<{ id: string; keyValues: string[]; sourceMessageIds: string[] }>
-    renderedAfter: string
-    availableOriginals: Set<string>
-  }) => { visible: number; expandOnly: number; partial: number; unavailable: string[]; passes: boolean }
-  CANDIDATE_RULES: ReadonlyArray<{ id: string; toolMaxAgeMessages: number; toolMaxTokens: number; reasoningMaxTokens: number }>
-  estimateTokensModel: (text: string) => number
-}
-
-const pregradePath = "../../../../08_evolution/lcm/tail-pregrade.mjs"
-const pregrade: PregradeApi = await import(pregradePath)
-const R4 = pregrade.CANDIDATE_RULES.find((rule) => rule.id === "R4")!
+/** R4 from `08_evolution/lcm/tail-pregrade.mjs` (2 / 800 / 0), pinned locally so the fork has no external imports. */
 const RULE_R4: SessionLcm.TailTruncationRule = {
-  toolMaxAgeMessages: R4.toolMaxAgeMessages,
-  toolMaxTokens: R4.toolMaxTokens,
-  reasoningMaxTokens: R4.reasoningMaxTokens,
+  toolMaxAgeMessages: 2,
+  toolMaxTokens: 800,
+  reasoningMaxTokens: 0,
 }
 
 const config = Config.testLayer()
@@ -159,9 +147,9 @@ describe("R4 tail truncation config", () => {
         document({
           engine: "lcm",
           lcm: {
-            tailToolMaxAgeMessages: R4.toolMaxAgeMessages,
-            tailToolMaxTokens: R4.toolMaxTokens,
-            tailReasoningMaxTokens: R4.reasoningMaxTokens,
+            tailToolMaxAgeMessages: RULE_R4.toolMaxAgeMessages,
+            tailToolMaxTokens: RULE_R4.toolMaxTokens,
+            tailReasoningMaxTokens: RULE_R4.reasoningMaxTokens,
           },
         }),
       ])
@@ -255,7 +243,9 @@ describe("R4 tail truncation semantics", () => {
             : [],
         ),
       ).join("\n")
-    expect(pregrade.estimateTokensModel(toolText(outgoing))).toBeLessThan(pregrade.estimateTokensModel(toolText(baseline)) / 3)
+    expect(SessionLcm.estimateTextTokensModel(toolText(outgoing))).toBeLessThan(
+      SessionLcm.estimateTextTokensModel(toolText(baseline)) / 3,
+    )
     expect(sentText(messages)).toContain("[Tool result truncated: ")
   })
 
@@ -291,46 +281,91 @@ describe("R4 tail truncation semantics", () => {
     expect(JSON.stringify(history)).toBe(before)
   })
 
-  test("matches 08_evolution/lcm/tail-pregrade.mjs applyTailRule and gradeTailRule on the same input", () => {
-    const covered = [user(1, "Покрытый вопрос"), assistant(2, [textPart("Покрытый ответ")])]
-    const history = [...covered, ...tailFixture()]
-    const node: SessionLcmState.Node = {
-      kind: "leaf",
-      messageIds: covered.map((message) => message.id),
-      childIds: [],
-      summary: "Сводка из покрытого префикса",
-      tokens: 100,
-      level: 1,
-      createdAt: 1,
-      degraded: false,
-    }
-    const doc: SessionLcmState.Document = { version: 1, rev: 1, nextId: 2, nodes: { s1: node }, roots: ["s1"] }
-    const rendered = SessionLcm.renderContext(history, doc, 15_000)
-    const tailTexts = rendered.messages.slice(1).map(SessionLcm.messageModelText)
-    const expected = pregrade.applyTailRule(rendered.block, tailTexts, R4)
-    const truncated = SessionLcm.truncateTailMessages(rendered.messages, RULE_R4)
-    const actual = [rendered.block, ...truncated.slice(1).map(SessionLcm.messageModelText)]
-      .filter((part) => part !== "")
-      .join("\n")
-    expect(actual).toBe(expected)
-
-    const facts = [
-      { id: "old-head", keyValues: ["ФАКТ_СТАРЫЙ_НАЧАЛО"], sourceMessageIds: [messageID(11)] },
-      { id: "old-tail", keyValues: ["ФАКТ_СТАРЫЙ_КОНЕЦ"], sourceMessageIds: [messageID(11)] },
-      { id: "fresh-head", keyValues: ["ФАКТ_СВЕЖИЙ_НАЧАЛО"], sourceMessageIds: [messageID(13)] },
-      { id: "covered", keyValues: ["Сводка из покрытого префикса"], sourceMessageIds: [messageID(2)] },
+  /**
+   * Fixed R4 oracle vector captured from `08_evolution/lcm/tail-pregrade.mjs`
+   * (`applyTailRule` + `gradeTailRule` + `estimateTokensModel`) on this exact fixture;
+   * pinned locally so autonomous `04_fork` checkouts need no parent harness files.
+   */
+  test("matches the fixed pregrade R4 vector: sha256, g0-v1 tokens and fact classification", () => {
+    const block = "LCM context (lossless)\nTools: lcm_describe/lcm_grep/lcm_expand\n[s1 leaf 1 100t msg_001..msg_002] Сводка покрытого префикса"
+    const messages = [
+      user(10, "Первый вопрос"),
+      assistant(11, [toolPart("old", "bash", "СТАРЫЙ_ФАКТ " + "а".repeat(40) + "\nСТАРЫЙ_ХВОСТ")]),
+      user(12, "Второй вопрос"),
+      assistant(13, [toolPart("fresh", "read", "СВЕЖИЙ_ФАКТ " + "b".repeat(1200) + "\nСВЕЖИЙ_ХВОСТ")]),
     ]
-    const availableOriginals = new Set(
-      facts.flatMap((fact) => fact.keyValues.map((value) => `${fact.sourceMessageIds[0]}::${value}`)),
+    const before = [block, ...messages.map(SessionLcm.messageModelText)].join("\n")
+    const truncated = SessionLcm.truncateTailMessages(messages, RULE_R4)
+    const actual = [block, ...truncated.map(SessionLcm.messageModelText)].join("\n")
+
+    expect(createHash("sha256").update(actual).digest("hex")).toBe(
+      "1d42e4ae94cd7c6141aff14ec0c9b156bed5d57e9ee57e7144944426e6b00e20",
     )
-    const baseline = pregrade.gradeTailRule({ facts, renderedAfter: [rendered.block, ...tailTexts].join("\n"), availableOriginals })
-    const graded = pregrade.gradeTailRule({ facts, renderedAfter: actual, availableOriginals })
-    expect(graded.unavailable).toEqual([])
-    expect(graded.passes).toBe(true)
-    expect(graded.visible).toBe(2)
-    expect(graded.expandOnly).toBe(2)
-    expect(graded.partial).toBe(baseline.partial)
-    expect(pregrade.estimateTokensModel(actual)).toBeLessThan(pregrade.estimateTokensModel([rendered.block, ...tailTexts].join("\n")))
+    expect(SessionLcm.estimateTextTokensModel(before)).toBeCloseTo(429.26099999999303, 8)
+    expect(SessionLcm.estimateTextTokensModel(actual)).toBeCloseTo(397.508999999993, 8)
+    expect(SessionLcm.estimateTextTokensModel(before) - SessionLcm.estimateTextTokensModel(actual)).toBeCloseTo(
+      31.75200000000001,
+      8,
+    )
+    expect(actual).toContain("[Tool result truncated: ")
+    expect(actual).toContain("(age 2 messages)]")
+    expect(actual).not.toContain("СТАРЫЙ_ФАКТ")
+    expect(actual).toContain("СВЕЖИЙ_ФАКТ")
+
+    // gradeTailRule classification of the fixed facts on `actual`: visible=2, expandOnly=2, partial=0, unavailable=0.
+    const facts = [
+      { id: "old-head", keyValues: ["СТАРЫЙ_ФАКТ"], original: "СТАРЫЙ_ФАКТ " + "а".repeat(40) + "\nСТАРЫЙ_ХВОСТ" },
+      { id: "old-tail", keyValues: ["СТАРЫЙ_ХВОСТ"], original: "СТАРЫЙ_ФАКТ " + "а".repeat(40) + "\nСТАРЫЙ_ХВОСТ" },
+      { id: "fresh-head", keyValues: ["СВЕЖИЙ_ФАКТ"], original: "СВЕЖИЙ_ФАКТ " + "b".repeat(1200) + "\nСВЕЖИЙ_ХВОСТ" },
+      { id: "covered", keyValues: ["Сводка покрытого префикса"], original: block },
+    ]
+    const statuses = facts.map((fact) =>
+      fact.keyValues.map((value) =>
+        actual.includes(value) ? "visible" : fact.original.includes(value) ? "expandOnly" : "unavailable",
+      ),
+    )
+    expect(statuses.flat()).toEqual(["expandOnly", "expandOnly", "visible", "visible"])
+    expect(statuses.flat().includes("unavailable")).toBe(false)
+  })
+
+  test("R6: truncating reasoning drops provider native/signature, untruncated reasoning keeps it", () => {
+    const native = { anthropic: { signature: "provider-signature" } }
+    const signedReasoning = SessionMessage.AssistantReasoning.make({ type: "reasoning", text: "р".repeat(400), native })
+    const shortReasoning = SessionMessage.AssistantReasoning.make({ type: "reasoning", text: "коротко", native })
+    const messages = [
+      assistant(30, [signedReasoning, shortReasoning, textPart("Ответ")]),
+      user(31, "вопрос"),
+    ]
+    const before = JSON.stringify(messages)
+    const rule: SessionLcm.TailTruncationRule = { toolMaxAgeMessages: 0, toolMaxTokens: 0, reasoningMaxTokens: 100 }
+    const truncated = SessionLcm.truncateTailMessages(messages, rule)
+    expect(JSON.stringify(messages)).toBe(before)
+    const first = truncated[0]!
+    expect(first.type).toBe("assistant")
+    if (first.type !== "assistant") return
+    const parts = first.content
+    expect(parts[0]!.type).toBe("reasoning")
+    expect("native" in parts[0]!).toBe(false)
+    expect(parts[0]!.type === "reasoning" && parts[0]!.text).toContain("[Assistant reasoning truncated: ")
+    expect(parts[1]).toMatchObject({ type: "reasoning", native })
+
+    const outgoing = toLLMMessages(messages, model, "test-provider", undefined, undefined, rule)
+    const outgoingReasoning = outgoing[0]!.content.filter((part) => part.type === "reasoning")
+    expect(outgoingReasoning.length).toBe(2)
+    expect(outgoingReasoning[0]!.type === "reasoning" && outgoingReasoning[0]!.native).toBeUndefined()
+    expect(outgoingReasoning[1]!.type === "reasoning" && outgoingReasoning[1]!.native).toEqual({ "test-provider": native })
+  })
+
+  /** Conscious deviation from `splitSections`: prefix-looking lines inside a tool body stay part of the tool section. */
+  test("Minor 1 pinned: section-prefix line inside tool output is truncated as one tool part", () => {
+    const output = "СТАРЫЙ_НАЧАЛО\n[User]: ФАКТ_ВНУТРИ_ИНСТРУМЕНТА\n" + "z".repeat(1_500)
+    const messages = [assistant(40, [toolPart("call_sections", "bash", output)]), user(41, "вопрос"), user(42, "ещё")]
+    const truncated = SessionLcm.truncateTailMessages(messages, RULE_R4)
+    const text = SessionLcm.messageModelText(truncated[0]!)
+    expect(text).not.toContain("[User]: ФАКТ_ВНУТРИ_ИНСТРУМЕНТА")
+    expect(text).toContain("[Tool result truncated: ")
+    expect(text).toContain("(age 2 messages)]")
+    expect(SessionLcm.messageModelText(messages[0]!)).toContain("[User]: ФАКТ_ВНУТРИ_ИНСТРУМЕНТА")
   })
 
   test("property: 100 random tool/reasoning bodies never grow under R4 and originals are immutable", () => {

@@ -2015,7 +2015,12 @@ export function truncateForPrompt(
     if (part.type === "reasoning" && reasoningCap > 0) {
       if (estimateTextTokensModel(part.text) <= reasoningCap) return part
       changed = true
-      return { ...part, text: truncatedSectionText(part.text, reasoningCap, "Assistant reasoning truncated") }
+      // A provider signature/encrypted reasoning is bound to the original text; never replay it with truncated text.
+      return {
+        type: "reasoning",
+        text: truncatedSectionText(part.text, reasoningCap, "Assistant reasoning truncated"),
+        ...(part.time === undefined ? {} : { time: part.time }),
+      }
     }
     if (part.type === "tool" && part.state.status === "completed" && (maxAge > 0 || toolCap > 0)) {
       const body = SessionRecentText.serializeToolContent(part.state.content)
