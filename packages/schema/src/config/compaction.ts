@@ -45,6 +45,9 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   maxCompactionMs: PositiveInt.pipe(optional).annotate({
     description: "Hard deadline for one LCM compaction in milliseconds (default: 180000).",
   }),
+  precompute: Schema.Boolean.pipe(optional).annotate({
+    description: "Allow idempotent deferred background LCM precompute (default: false; gated by double-billing test).",
+  }),
 }) {}
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({

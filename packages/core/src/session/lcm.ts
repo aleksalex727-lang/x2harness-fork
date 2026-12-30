@@ -1,6 +1,6 @@
 export * as SessionLcm from "./lcm.js"
 
-import { and, eq, sql } from "drizzle-orm"
+import { and, eq, like, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Automation } from "@opencode/schema/automation"
 import { Session } from "@opencode/schema/session"
@@ -40,6 +40,7 @@ export type Settings = {
   maxBilledTokens: number
   summaryConcurrency: number
   maxCompactionMs: number
+  precompute: boolean
 }
 
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
@@ -63,6 +64,7 @@ export const DEFAULT_SETTINGS: Settings = {
   maxBilledTokens: 175_000,
   summaryConcurrency: 2,
   maxCompactionMs: 180_000,
+  precompute: false,
 }
 
 /** Bounded retry policy for transient 429/5xx summary failures, inside the compaction deadline. */
@@ -153,6 +155,7 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.maxBilledTokens, 1)) return "maxBilledTokens"
   if (!isInt(settings.summaryConcurrency, 1)) return "summaryConcurrency"
   if (!isInt(settings.maxCompactionMs, 1)) return "maxCompactionMs"
+  if (typeof settings.precompute !== "boolean") return "precompute"
   return undefined
 }
 
@@ -314,6 +317,26 @@ export type CompactResult = {
   readonly degradedStop?: boolean
   readonly mode?: Mode
   readonly prefixRewrittenAtCompaction?: boolean
+}
+
+export type PrecomputeInput = {
+  readonly sessionID: Session.ID
+  /** One billed compaction per key; retries and parallel calls with the same key are deferred. */
+  readonly idempotencyKey: string
+  readonly reason?: "auto" | "manual" | "overflow"
+  readonly keepTokens: number
+  readonly summarize: SummaryCall
+  readonly model?: SessionLcmState.ModelRef
+  readonly maxOutputTokens?: number
+}
+
+/** Metadata-only: never carries message text, summary content or digest. */
+export type PrecomputeResult = {
+  readonly status: "completed" | "skipped" | "failed" | "deferred"
+  readonly idempotencyKey: string
+  readonly billedTokensSpent: number
+  readonly attempts: number
+  readonly reason?: "precompute-disabled" | CompactResult["reason"]
 }
 
 /** A headless LCM does not wait forever for an interactive degraded-choice form. */
@@ -687,6 +710,8 @@ export interface Interface extends State.Transformable<Editor> {
     keepTokens?: number,
   ) => Effect.Effect<{ messages: SessionMessage.Info[]; block: string; rootIds: string[] }>
   readonly compact: (input: CompactInput) => Effect.Effect<CompactResult>
+  /** Idempotent deferred compaction; off by default (`compaction.lcm.precompute = false`). */
+  readonly precompute: (input: PrecomputeInput) => Effect.Effect<PrecomputeResult>
   readonly shadow: (input: ShadowInput) => Effect.Effect<ShadowOutcome>
   readonly toolsVisible: (sessionID: Session.ID, nativeModel?: boolean) => Effect.Effect<boolean>
   readonly grep: (sessionID: Session.ID, input: LcmGrepInput) => Effect.Effect<GrepOutput, Tool.Error>
@@ -712,6 +737,16 @@ export type LeafNodeInput = {
 
 export const lcmDocumentKey = (sessionID: Session.ID): string => `session:lcm:${sessionID}`
 export const lcmControlKey = (sessionID: Session.ID): string => `session:lcm:${sessionID}:control`
+export const lcmPrecomputeKey = (sessionID: Session.ID, idempotencyKey: string): string =>
+  `session:lcm:${sessionID}:precompute:${idempotencyKey}`
+
+const PrecomputeClaim = Schema.Struct({
+  version: Schema.Literal(1),
+  idempotencyKey: Schema.String,
+  status: Schema.Literals(["running", "completed", "skipped", "failed"]),
+  billedTokensSpent: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  attempts: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+})
 
 export function emptyDocument(nextId = 1): SessionLcmState.Document {
   return { version: 1, rev: 0, nextId, nodes: {}, roots: [] }
@@ -810,6 +845,59 @@ export const writeControl = Effect.fn("SessionLcm.writeControl")(function* (
     .run()
     .pipe(Effect.orDie)
 })
+
+/** Durable single-flight claim: the unique KV key elects one billed compaction per idempotencyKey. */
+const claimPrecompute = (sessionID: Session.ID, idempotencyKey: string) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const now = yield* Clock.currentTimeMillis
+    const row = yield* db
+      .insert(KVTable)
+      .values({
+        key: lcmPrecomputeKey(sessionID, idempotencyKey),
+        value: {
+          version: 1,
+          idempotencyKey,
+          status: "running",
+          billedTokensSpent: 0,
+          attempts: 0,
+        },
+        time_created: now,
+        time_updated: now,
+      })
+      .onConflictDoNothing()
+      .returning({ key: KVTable.key })
+      .get()
+      .pipe(Effect.orDie)
+    return row !== undefined
+  })
+
+const readPrecomputeClaim = (sessionID: Session.ID, idempotencyKey: string) =>
+  Effect.gen(function* () {
+    const parsed = parseRaw(yield* readRaw(lcmPrecomputeKey(sessionID, idempotencyKey)))
+    if (parsed.kind !== "ok") return undefined
+    return Option.getOrUndefined(Schema.decodeUnknownOption(PrecomputeClaim)(parsed.value))
+  })
+
+const finishPrecomputeClaim = (
+  sessionID: Session.ID,
+  idempotencyKey: string,
+  status: "completed" | "skipped" | "failed",
+  billedTokensSpent: number,
+  attempts: number,
+) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    yield* db
+      .update(KVTable)
+      .set({
+        value: { version: 1, idempotencyKey, status, billedTokensSpent, attempts },
+        time_updated: yield* Clock.currentTimeMillis,
+      })
+      .where(eq(KVTable.key, lcmPrecomputeKey(sessionID, idempotencyKey)))
+      .run()
+      .pipe(Effect.orDie)
+  })
 
 export const compareAndSetDocument = (
   sessionID: Session.ID,
@@ -1313,6 +1401,68 @@ export const layer = Layer.effect(
         }),
       )
 
+    // Provisional interrupted reason: record() replaces it with the real outcome; an early interrupt keeps it.
+    const beginCompaction = (sessionID: Session.ID) =>
+      Effect.gen(function* () {
+        const previous = lastCompaction.get(sessionID)
+        lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })
+        compactionStartedAt.set(sessionID, yield* Clock.currentTimeMillis)
+        return previous
+      })
+
+    const restoreCompactionMetrics = (sessionID: Session.ID, snapshot: CompactionBudgetSnapshot | undefined) =>
+      Effect.sync(() => {
+        if (snapshot === undefined) lastCompaction.delete(sessionID)
+        else lastCompaction.set(sessionID, snapshot)
+      })
+
+    /** Idempotent deferred compaction via a durable KV claim; no background fibers and no native fallback. */
+    const precompute = (input: PrecomputeInput): Effect.Effect<PrecomputeResult> =>
+      Effect.gen(function* () {
+        const resolved = yield* resolve(input.sessionID)
+        if (!resolved.ok || resolved.engine === "native" || !resolved.config.precompute)
+          return {
+            status: "skipped" as const,
+            idempotencyKey: input.idempotencyKey,
+            billedTokensSpent: 0,
+            attempts: 0,
+            reason: "precompute-disabled" as const,
+          }
+        // The unique KV key elects one billed compaction per idempotencyKey across processes and restarts.
+        const claimed = yield* provideDb(claimPrecompute(input.sessionID, input.idempotencyKey))
+        if (!claimed) {
+          const existing = yield* provideDb(readPrecomputeClaim(input.sessionID, input.idempotencyKey))
+          return {
+            status: "deferred" as const,
+            idempotencyKey: input.idempotencyKey,
+            billedTokensSpent: existing?.billedTokensSpent ?? 0,
+            attempts: existing?.attempts ?? 0,
+          }
+        }
+        const previous = yield* beginCompaction(input.sessionID)
+        const result = yield* compact({
+          sessionID: input.sessionID,
+          reason: input.reason ?? "auto",
+          keepTokens: input.keepTokens,
+          summarize: input.summarize,
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.maxOutputTokens === undefined ? {} : { maxOutputTokens: input.maxOutputTokens }),
+        })
+        if (result.status === "skipped") yield* restoreCompactionMetrics(input.sessionID, previous)
+        const billedTokensSpent = result.billedTokensSpent ?? 0
+        const attempts = result.attempts ?? 0
+        yield* provideDb(
+          finishPrecomputeClaim(input.sessionID, input.idempotencyKey, result.status, billedTokensSpent, attempts),
+        )
+        return {
+          status: result.status,
+          idempotencyKey: input.idempotencyKey,
+          billedTokensSpent,
+          attempts,
+          ...(result.reason ? { reason: result.reason } : {}),
+        }
+      })
+
     /** Synchronous sidecar after native compaction: builds leaves without touching the modeled context or events. */
     const shadow = (input: ShadowInput): Effect.Effect<ShadowOutcome> =>
       runExclusive(
@@ -1447,6 +1597,11 @@ export const layer = Layer.effect(
         const { doc } = yield* provideDb(readDocument(sessionID))
         const maxNodeId = Math.max(control.maxNodeId, doc.nextId - 1)
         yield* db.delete(KVTable).where(eq(KVTable.key, lcmDocumentKey(sessionID))).run().pipe(Effect.orDie)
+        yield* db
+          .delete(KVTable)
+          .where(like(KVTable.key, `session:lcm:${sessionID}:precompute:%`))
+          .run()
+          .pipe(Effect.orDie)
         yield* provideDb(writeControl(sessionID, { version: 1, mode: "manual", maxNodeId }))
         yield* clearRebuildFailure(sessionID)
         expandMetrics.delete(sessionID)
@@ -1554,24 +1709,14 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       resolve,
-      // Provisional interrupted reason: record() replaces it with the real outcome; an early interrupt keeps it.
-      beginCompaction: (sessionID) =>
-        Effect.gen(function* () {
-          const previous = lastCompaction.get(sessionID)
-          lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })
-          compactionStartedAt.set(sessionID, yield* Clock.currentTimeMillis)
-          return previous
-        }),
-      restoreCompactionMetrics: (sessionID, snapshot) =>
-        Effect.sync(() => {
-          if (snapshot === undefined) lastCompaction.delete(sessionID)
-          else lastCompaction.set(sessionID, snapshot)
-        }),
+      beginCompaction,
+      restoreCompactionMetrics,
       lastCompactionMetrics: (sessionID) => Effect.sync(() => lastCompaction.get(sessionID)),
       status,
       reset,
       render,
       compact,
+      precompute,
       shadow,
       toolsVisible,
       grep,

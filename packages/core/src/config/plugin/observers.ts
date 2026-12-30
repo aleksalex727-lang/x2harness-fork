@@ -123,6 +123,7 @@ export const lcm = observer({
             ? {}
             : { summaryConcurrency: compaction.lcm.summaryConcurrency }),
           ...(compaction.lcm?.maxCompactionMs === undefined ? {} : { maxCompactionMs: compaction.lcm.maxCompactionMs }),
+          ...(compaction.lcm?.precompute === undefined ? {} : { precompute: compaction.lcm.precompute }),
         })
       }
     }),

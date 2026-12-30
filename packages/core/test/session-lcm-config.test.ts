@@ -257,6 +257,7 @@ describe("SessionLcm.resolveConfig", () => {
       maxBilledTokens: 175_000,
       summaryConcurrency: 2,
       maxCompactionMs: 180_000,
+      precompute: false,
     })
     expect("keepTokens" in resolved.config).toBe(false)
   })
@@ -325,6 +326,8 @@ describe("SessionLcm.resolveConfig", () => {
       ["maxCompactionMs", 0],
       ["maxCompactionMs", -1],
       ["maxCompactionMs", 1.5],
+      ["precompute", "true"],
+      ["precompute", 1],
     ]
     for (const [option, value] of cases) {
       const settings = { ...SessionLcm.DEFAULT_SETTINGS, engine: "lcm" as const, [option]: value }
@@ -365,6 +368,7 @@ describe("SessionLcm.resolveConfig properties", () => {
       "maxBilledTokens",
       "summaryConcurrency",
       "maxCompactionMs",
+      "precompute",
     ]
     let seed = 7
     const next = () => {
@@ -440,6 +444,7 @@ describe("ConfigObservers.lcm", () => {
             maxBilledTokens: 90_000,
             summaryConcurrency: 4,
             maxCompactionMs: 120_000,
+            precompute: true,
           },
         }),
       ])
@@ -467,6 +472,7 @@ describe("ConfigObservers.lcm", () => {
           maxBilledTokens: 90_000,
           summaryConcurrency: 4,
           maxCompactionMs: 120_000,
+          precompute: true,
         },
       })
     }),
