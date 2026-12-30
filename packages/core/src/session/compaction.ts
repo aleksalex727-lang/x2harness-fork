@@ -530,7 +530,8 @@ export const layer = Layer.effect(
         return Effect.gen(function* () {
           const prepared = yield* prepareSummary(context, input.prompt, input.summaryTokens, input.maxOutputTokens)
           // `summaryTokens` bounds the visible summary; `maxOutputTokens` is the completion budget
-          // (reasoning + visible summary) from compaction.lcm.summaryMaxOutputTokens.
+          // (reasoning + visible summary) from compaction.lcm.summaryMaxOutputTokens, further bounded by the
+          // model's output limit in `prepareSummary`.
           const request: LLMRequest = prepared.request
           const reply = yield* lcmStream(context, request, prepared, attemptUsage)
           const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)

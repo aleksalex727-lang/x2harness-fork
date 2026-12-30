@@ -51,8 +51,8 @@ export type Settings = {
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
 export const CONTEXT_WEIGHTS_VERSION = "g0-v1"
 export const DEFAULT_CONTEXT_SCAFFOLD_TOKENS = 20_565
-/** Upper bound on the completion budget of one summary call, bounding the fail-closed output reserve. */
-export const MAX_SUMMARY_OUTPUT_TOKENS = 4_096
+/** Default completion budget (reasoning + visible summary) of one summary call, from the D-038 30k probe. */
+export const MAX_SUMMARY_OUTPUT_TOKENS = 22_980
 
 export const DEFAULT_SETTINGS: Settings = {
   engine: "native",
@@ -61,7 +61,7 @@ export const DEFAULT_SETTINGS: Settings = {
   condenseFanIn: 4,
   softRatio: 0.75,
   maxExpandChars: 8_000,
-  summarizeTimeoutMs: 90_000,
+  summarizeTimeoutMs: 124_246,
   shadowBudgetTokens: 50_000,
   headlessOnDegraded: "continue",
   degradedWindow: 20,
@@ -69,8 +69,8 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedStopConsecutive: 2,
   degradedWarnShare: 0.15,
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
-  maxBilledTokens: 450_000,
-  summaryConcurrency: 2,
+  maxBilledTokens: 1_350_000,
+  summaryConcurrency: 4,
   summaryMaxOutputTokens: MAX_SUMMARY_OUTPUT_TOKENS,
   maxCompactionMs: 420_000,
   precompute: false,

@@ -278,8 +278,8 @@ describe("SessionLcm.resolveConfig", () => {
       condenseFanIn: 4,
       softRatio: 0.75,
       maxExpandChars: 8_000,
-      summarizeTimeoutMs: 90_000,
-      summaryMaxOutputTokens: 4_096,
+      summarizeTimeoutMs: 124_246,
+      summaryMaxOutputTokens: 22_980,
       shadowBudgetTokens: 50_000,
       headlessOnDegraded: "continue",
       degradedWindow: 20,
@@ -287,8 +287,8 @@ describe("SessionLcm.resolveConfig", () => {
       degradedStopConsecutive: 2,
       degradedWarnShare: 0.15,
       contextScaffoldTokens: 20_565,
-      maxBilledTokens: 450_000,
-      summaryConcurrency: 2,
+      maxBilledTokens: 1_350_000,
+      summaryConcurrency: 4,
       maxCompactionMs: 420_000,
       precompute: false,
       tailToolMaxAgeMessages: 0,
@@ -298,19 +298,20 @@ describe("SessionLcm.resolveConfig", () => {
     expect("keepTokens" in resolved.config).toBe(false)
   })
 
-  test("D-036/Q27 defaults use 450_000 billed tokens, 90_000 ms summary timeout and a 420_000 ms hard cap", () => {
-    expect(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens).toBe(450_000)
-    expect(SessionLcm.DEFAULT_SETTINGS.summarizeTimeoutMs).toBe(90_000)
+  test("D-038 probe defaults use 1_350_000 billed tokens, 124_246 ms timeout, 22_980 cap and concurrency 4", () => {
+    expect(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens).toBe(1_350_000)
+    expect(SessionLcm.DEFAULT_SETTINGS.summarizeTimeoutMs).toBe(124_246)
     expect(SessionLcm.DEFAULT_SETTINGS.maxCompactionMs).toBe(420_000)
-    expect(SessionLcm.DEFAULT_SETTINGS.summaryConcurrency).toBe(2)
+    expect(SessionLcm.DEFAULT_SETTINGS.summaryConcurrency).toBe(4)
     expect(SessionLcm.minSummaryTimeoutMs(30_000)).toBe(90_000)
-    expect(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS).toBe(4_096)
-    expect(SessionLcm.DEFAULT_SETTINGS.summaryMaxOutputTokens).toBe(4_096)
+    expect(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS).toBe(22_980)
+    expect(SessionLcm.DEFAULT_SETTINGS.summaryMaxOutputTokens).toBe(22_980)
     const resolved = SessionLcm.resolveConfig(SessionLcm.DEFAULT_SETTINGS, undefined, undefined)
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
-    expect(resolved.config.maxBilledTokens).toBe(450_000)
-    expect(resolved.config.summarizeTimeoutMs).toBe(90_000)
+    expect(resolved.config.maxBilledTokens).toBe(1_350_000)
+    expect(resolved.config.summarizeTimeoutMs).toBe(124_246)
+    expect(resolved.config.summaryMaxOutputTokens).toBe(22_980)
     expect(resolved.config.maxCompactionMs).toBe(420_000)
   })
 

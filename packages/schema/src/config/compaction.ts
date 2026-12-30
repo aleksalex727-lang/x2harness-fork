@@ -34,7 +34,7 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   softRatio: SoftRatio.pipe(optional),
   maxExpandChars: ExpandChars.pipe(optional),
   summarizeTimeoutMs: PositiveInt.pipe(optional).annotate({
-    description: "Timeout for one LCM summary call in milliseconds (default: 90000; at least 3 ms per chunkTokens).",
+    description: "Timeout for one LCM summary call in milliseconds (default: 124246; at least 3 ms per chunkTokens).",
   }),
   shadowBudgetTokens: NonNegativeInt.pipe(optional),
   headlessOnDegraded: HeadlessOnDegraded.pipe(optional),
@@ -44,14 +44,13 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedWarnShare: StopShare.pipe(optional),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
   maxBilledTokens: PositiveInt.pipe(optional).annotate({
-    description: "Maximum billed tokens allowed for one LCM compaction (default: 450000).",
+    description: "Maximum billed tokens allowed for one LCM compaction (default: 1350000).",
   }),
   summaryConcurrency: PositiveInt.pipe(optional).annotate({
-    description: "Maximum number of independent LCM summary calls running at once (default: 2).",
+    description: "Maximum number of independent LCM summary calls running at once (default: 4).",
   }),
   summaryMaxOutputTokens: PositiveInt.pipe(optional).annotate({
-    description:
-      "Completion budget (reasoning + visible summary) of one LCM summary call (default: 4096; Q28 probe sets the final cap).",
+    description: "Completion budget (reasoning + visible summary) of one LCM summary call (default: 22980).",
   }),
   maxCompactionMs: PositiveInt.pipe(optional).annotate({
     description: "Hard deadline for one LCM compaction in milliseconds (default: 420000).",

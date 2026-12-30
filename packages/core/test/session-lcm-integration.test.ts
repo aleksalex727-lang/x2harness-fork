@@ -2502,7 +2502,7 @@ it.effect(
     }),
 )
 
-it.effect("Minor 1: missing model limit reserves the capped 4096 output budget", () =>
+it.effect("Minor 1: missing model limit reserves the capped 22980 output budget", () =>
   Effect.gen(function* () {
     yield* resetFake()
     const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 4_000 })
@@ -3014,7 +3014,7 @@ for (const status of [429, 500] as const) {
         .at(-1)!
         .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("\n")
-      const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096
+      const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 22_980
       // Two failed attempts carry no usage (fail-closed reserve); the successful third bills provider fact 17.
       const billed = reserve * 2 + (10 + 2 + 1 + 4)
       const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
@@ -3083,7 +3083,7 @@ it.live("P1.2: transport AIError 401 is not retried (one attempt per level, no b
       .at(-1)!
       .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
       .join("\n")
-    const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096
+    const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 22_980
     // The failed 401 keeps its full reserve; the successful L2 call bills provider fact 17.
     const billed = reserve + (10 + 2 + 1 + 4)
     const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
@@ -3279,7 +3279,7 @@ it.effect("Slim summary requests carry no harness system scaffold or tools and s
   }),
 )
 
-it.live("D-036: summary requests cap maxTokens at 4096 under a 32k model output limit", () =>
+it.live("D-038: summary requests use the 22980 default completion cap under a 32k model output limit", () =>
   Effect.gen(function* () {
     yield* resetFake()
     yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
@@ -3298,8 +3298,8 @@ it.live("D-036: summary requests cap maxTokens at 4096 under a 32k model output 
       ),
     ).toEqual({ status: "completed" })
     expect(requests.length).toBeGreaterThan(0)
-    expect(requests[0]!.maxTokens).toBe(4_096)
-    expect(requests.every((request) => request.maxTokens! <= 4_096)).toBe(true)
+    expect(requests[0]!.maxTokens).toBe(22_980)
+    expect(requests.every((request) => request.maxTokens === 22_980)).toBe(true)
   }),
 )
 
@@ -3368,7 +3368,7 @@ it.live("D-037/Q28: fail-closed reserve uses the configured summaryMaxOutputToke
   }),
 )
 
-it.live("BUG-013: twelve usage-less timeouts cap phantom 65536 output at 4096 per reserve", () =>
+it.live("BUG-013/D-038: twelve usage-less timeouts cap phantom 65536 output at 22980 per reserve", () =>
   Effect.gen(function* () {
     yield* resetFake()
     const lcm = yield* configureLcm({
@@ -3397,7 +3397,7 @@ it.live("BUG-013: twelve usage-less timeouts cap phantom 65536 output at 4096 pe
     expect(result.attempts).toBe(12)
     expect(result.degradedCount).toBe(6)
     const expected = prompts.reduce(
-      (sum, prompt) => sum + Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096,
+      (sum, prompt) => sum + Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 22_980,
       0,
     )
     expect(result.billedTokensSpent).toBe(expected)
