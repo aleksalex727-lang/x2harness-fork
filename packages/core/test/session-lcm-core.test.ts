@@ -109,6 +109,7 @@ describe("SessionLcm pure core", () => {
     const summarizeUnit = SessionLcm.makeSummarizer(() => Effect.succeed({ ok: false, reason: "error" }), {
       summaryTokens: 60,
       summarizeTimeoutMs: 100,
+      summaryMaxOutputTokens: 4_096,
     })
     const messages: SessionMessage.Info[] = [
       user(1, "ALPHA-TEXT-SECRET"),
@@ -132,6 +133,7 @@ describe("SessionLcm pure core", () => {
         condenseFanIn: 2,
         summaryTokens: 60,
         summarizeTimeoutMs: 100,
+        summaryMaxOutputTokens: 4_096,
       }),
     )
     expect(result.condensed).toBe(true)
@@ -169,6 +171,7 @@ describe("SessionLcm pure core", () => {
     const summarizeUnit = SessionLcm.makeSummarizer(() => Effect.succeed({ ok: true, text: "Deterministic condensing summary" }), {
       summaryTokens: 60,
       summarizeTimeoutMs: 100,
+      summaryMaxOutputTokens: 4_096,
     })
     for (let iteration = 0; iteration < 100; iteration++) {
       const messages: SessionMessage.Info[] = []
@@ -180,7 +183,7 @@ describe("SessionLcm pure core", () => {
       }
       const validIds = new Set(messages.map((message) => message.id))
       const fanIn = 2 + Math.floor(rand() * 3)
-      const config = { condenseFanIn: fanIn, summaryTokens: 60, summarizeTimeoutMs: 100 }
+      const config = { condenseFanIn: fanIn, summaryTokens: 60, summarizeTimeoutMs: 100, summaryMaxOutputTokens: 4_096 }
       const { chunks } = SessionLcm.planLeaves(messages, [], {}, 1, 4)
       const leaves = await Effect.runPromise(
         SessionLcm.buildLeaves(chunks, new Map(messages.map((message) => [message.id, message])), summarizeUnit, config),
@@ -1043,7 +1046,7 @@ describe("SessionLcm context model and breakdown", () => {
 
 describe("SessionLcm L3 failure telemetry", () => {
   const usage: SessionLcm.SummaryUsage = { input: 7, cacheRead: 1, cacheWrite: 2, output: 3, reasoning: 4 }
-  const config = { summaryTokens: 120, summarizeTimeoutMs: 15 }
+  const config = { summaryTokens: 120, summarizeTimeoutMs: 15, summaryMaxOutputTokens: 4_096 }
   const failureReasons = SessionLcmState.FailureReason.literals
 
   const summarizeUnitFor = (
@@ -1180,6 +1183,7 @@ describe("SessionLcm L3 failure telemetry", () => {
         condenseFanIn: 2,
         summaryTokens: 120,
         summarizeTimeoutMs: 15,
+        summaryMaxOutputTokens: 4_096,
       }),
     )
     const condensed = result.doc.nodes[result.doc.roots[0]!]!

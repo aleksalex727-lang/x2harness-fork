@@ -49,6 +49,10 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   summaryConcurrency: PositiveInt.pipe(optional).annotate({
     description: "Maximum number of independent LCM summary calls running at once (default: 2).",
   }),
+  summaryMaxOutputTokens: PositiveInt.pipe(optional).annotate({
+    description:
+      "Completion budget (reasoning + visible summary) of one LCM summary call (default: 4096; Q28 probe sets the final cap).",
+  }),
   maxCompactionMs: PositiveInt.pipe(optional).annotate({
     description: "Hard deadline for one LCM compaction in milliseconds (default: 420000).",
   }),

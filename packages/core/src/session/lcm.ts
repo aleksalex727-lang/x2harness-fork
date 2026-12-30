@@ -40,6 +40,7 @@ export type Settings = {
   contextScaffoldTokens: number
   maxBilledTokens: number
   summaryConcurrency: number
+  summaryMaxOutputTokens: number
   maxCompactionMs: number
   precompute: boolean
   tailToolMaxAgeMessages: number
@@ -50,6 +51,8 @@ export type Settings = {
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
 export const CONTEXT_WEIGHTS_VERSION = "g0-v1"
 export const DEFAULT_CONTEXT_SCAFFOLD_TOKENS = 20_565
+/** Upper bound on the completion budget of one summary call, bounding the fail-closed output reserve. */
+export const MAX_SUMMARY_OUTPUT_TOKENS = 4_096
 
 export const DEFAULT_SETTINGS: Settings = {
   engine: "native",
@@ -68,6 +71,7 @@ export const DEFAULT_SETTINGS: Settings = {
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
   maxBilledTokens: 450_000,
   summaryConcurrency: 2,
+  summaryMaxOutputTokens: MAX_SUMMARY_OUTPUT_TOKENS,
   maxCompactionMs: 420_000,
   precompute: false,
   tailToolMaxAgeMessages: 0,
@@ -96,8 +100,6 @@ export const tailRuleFromSettings = (settings: Settings): TailTruncationRule => 
 
 /** Bounded retry policy for transient 429/5xx summary failures per chunk, inside the compaction deadline. */
 export const MAX_SUMMARY_RETRIES = 2
-/** Upper bound on the completion budget of one summary call, bounding the fail-closed output reserve. */
-export const MAX_SUMMARY_OUTPUT_TOKENS = 4_096
 /** 30k chunkTokens / 30s base: every chunk needs at least 3 ms of summary timeout per chunk token. */
 export function minSummaryTimeoutMs(chunkTokens: number): number {
   return chunkTokens * 3
@@ -189,6 +191,7 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.contextScaffoldTokens, 0)) return "contextScaffoldTokens"
   if (!isInt(settings.maxBilledTokens, 1)) return "maxBilledTokens"
   if (!isInt(settings.summaryConcurrency, 1)) return "summaryConcurrency"
+  if (!isInt(settings.summaryMaxOutputTokens, 1)) return "summaryMaxOutputTokens"
   if (!isInt(settings.maxCompactionMs, 1)) return "maxCompactionMs"
   if (typeof settings.precompute !== "boolean") return "precompute"
   if (!isInt(settings.tailToolMaxAgeMessages, 0)) return "tailToolMaxAgeMessages"
@@ -303,6 +306,8 @@ export type SummaryCallInput = {
   readonly level: 1 | 2
   readonly prompt: string
   readonly summaryTokens: number
+  /** Completion budget (reasoning + visible summary) for this call. */
+  readonly maxOutputTokens: number
 }
 
 export type SummaryOutcome =
@@ -535,7 +540,7 @@ export const buildLeaves = (
 /** Shared L1 -> L2 -> L3 (0 LLM calls) escalation for native LCM and shadow compaction. */
 export const makeSummarizer = (
   summarize: SummaryCall,
-  config: Pick<LcmConfig, "summaryTokens" | "summarizeTimeoutMs">,
+  config: Pick<LcmConfig, "summaryTokens" | "summarizeTimeoutMs" | "summaryMaxOutputTokens">,
   deadline?: CompactionDeadline,
 ) => {
   const once = (level: 1 | 2, messageIds: string[], text: string) =>
@@ -548,6 +553,7 @@ export const makeSummarizer = (
           summaryTokens: config.summaryTokens,
         }),
         summaryTokens: config.summaryTokens,
+        maxOutputTokens: config.summaryMaxOutputTokens,
       }).pipe(
         Effect.timeoutOrElse({
           duration: Duration.millis(config.summarizeTimeoutMs),
@@ -1342,7 +1348,7 @@ export const layer = Layer.effect(
               resolved.config.maxBilledTokens,
               (prompt) =>
                 Math.ceil(estimateTextTokensModel(prompt)) +
-                Math.min(input.maxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS, MAX_SUMMARY_OUTPUT_TOKENS),
+                Math.min(input.maxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS, resolved.config.summaryMaxOutputTokens),
               (snapshot) =>
                 lastCompaction.set(sessionID, {
                   billedTokensSpent: snapshot.billedTokensSpent,
@@ -2508,7 +2514,7 @@ export function condenseRoots(
   doc: SessionLcmState.Document,
   control: SessionLcmState.Control,
   summarizeUnit: ReturnType<typeof makeSummarizer>,
-  config: Pick<LcmConfig, "condenseFanIn" | "summaryTokens" | "summarizeTimeoutMs">,
+  config: Pick<LcmConfig, "condenseFanIn" | "summaryTokens" | "summarizeTimeoutMs" | "summaryMaxOutputTokens">,
 ): Effect.Effect<{
   readonly doc: SessionLcmState.Document
   readonly control: SessionLcmState.Control

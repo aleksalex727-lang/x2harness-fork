@@ -125,6 +125,9 @@ export const lcm = observer({
           ...(compaction.lcm?.summaryConcurrency === undefined
             ? {}
             : { summaryConcurrency: compaction.lcm.summaryConcurrency }),
+          ...(compaction.lcm?.summaryMaxOutputTokens === undefined
+            ? {}
+            : { summaryMaxOutputTokens: compaction.lcm.summaryMaxOutputTokens }),
           ...(compaction.lcm?.maxCompactionMs === undefined ? {} : { maxCompactionMs: compaction.lcm.maxCompactionMs }),
           ...(compaction.lcm?.precompute === undefined ? {} : { precompute: compaction.lcm.precompute }),
           ...(compaction.lcm?.tailToolMaxAgeMessages === undefined

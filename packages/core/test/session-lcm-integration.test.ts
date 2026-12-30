@@ -3303,6 +3303,71 @@ it.live("D-036: summary requests cap maxTokens at 4096 under a 32k model output 
   }),
 )
 
+it.live("D-037/Q28: summaryMaxOutputTokens overrides the 4096 cap for summary requests", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, summaryMaxOutputTokens: 16_384 })
+    const sessionID = Session.ID.make("ses_lcm_output_cap_override")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " raise-1"),
+      textAssistant(tokenText(40) + " raise-2"),
+      textUser(tokenText(40) + " raise-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((request) => request.maxTokens === 16_384)).toBe(true)
+  }),
+)
+
+it.live("D-037/Q28: fail-closed reserve uses the configured summaryMaxOutputTokens", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 1,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 1_000_000,
+      summaryMaxOutputTokens: 8_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_reserve_override")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " reserve-1"),
+      textAssistant(tokenText(40) + " reserve-2"),
+      textUser(tokenText(40) + " reserve-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const prompts: string[] = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.sync(() => {
+        prompts.push(input.prompt)
+        return { ok: false as const, reason: "timeout" as const }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 65_536,
+    })
+    expect(result.status).toBe("completed")
+    expect(result.attempts).toBe(2)
+    const expected = prompts.reduce(
+      (sum, prompt) => sum + Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 8_000,
+      0,
+    )
+    expect(result.billedTokensSpent).toBe(expected)
+  }),
+)
+
 it.live("BUG-013: twelve usage-less timeouts cap phantom 65536 output at 4096 per reserve", () =>
   Effect.gen(function* () {
     yield* resetFake()

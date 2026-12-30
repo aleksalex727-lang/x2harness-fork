@@ -633,7 +633,11 @@ describe("SessionLcm shadow sidecar and metrics", () => {
       expect(compactNodes[0]!.summary.endsWith("...[truncated]")).toBe(true)
       expect(compactNodes[1]).toMatchObject({ summary: "NORMAL-1", level: 1, degraded: false })
 
-      const summarizeUnit = SessionLcm.makeSummarizer(summarize, { summaryTokens: 120, summarizeTimeoutMs: 30_000 })
+      const summarizeUnit = SessionLcm.makeSummarizer(summarize, {
+        summaryTokens: 120,
+        summarizeTimeoutMs: 30_000,
+        summaryMaxOutputTokens: 4_096,
+      })
       const leaves = yield* SessionLcm.buildLeaves(
         SessionLcm.planShadowLeaves(shadowMessages, 130),
         new Map(shadowMessages.map((message) => [message.id, message])),

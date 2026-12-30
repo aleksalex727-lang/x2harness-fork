@@ -179,6 +179,7 @@ describe("ConfigCompaction engine/lcm normalization", () => {
       softRatio: 0.6,
       maxExpandChars: 12000,
       summarizeTimeoutMs: 12345,
+      summaryMaxOutputTokens: 16384,
       shadowBudgetTokens: 1000,
       headlessOnDegraded: "fail" as const,
       degradedWindow: 10,
@@ -278,6 +279,7 @@ describe("SessionLcm.resolveConfig", () => {
       softRatio: 0.75,
       maxExpandChars: 8_000,
       summarizeTimeoutMs: 90_000,
+      summaryMaxOutputTokens: 4_096,
       shadowBudgetTokens: 50_000,
       headlessOnDegraded: "continue",
       degradedWindow: 20,
@@ -303,6 +305,7 @@ describe("SessionLcm.resolveConfig", () => {
     expect(SessionLcm.DEFAULT_SETTINGS.summaryConcurrency).toBe(2)
     expect(SessionLcm.minSummaryTimeoutMs(30_000)).toBe(90_000)
     expect(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS).toBe(4_096)
+    expect(SessionLcm.DEFAULT_SETTINGS.summaryMaxOutputTokens).toBe(4_096)
     const resolved = SessionLcm.resolveConfig(SessionLcm.DEFAULT_SETTINGS, undefined, undefined)
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
@@ -383,6 +386,9 @@ describe("SessionLcm.resolveConfig", () => {
       ["maxExpandChars", 0],
       ["maxExpandChars", 32_001],
       ["summarizeTimeoutMs", 0],
+      ["summaryMaxOutputTokens", 0],
+      ["summaryMaxOutputTokens", -1],
+      ["summaryMaxOutputTokens", 1.5],
       ["shadowBudgetTokens", -1],
       ["headlessOnDegraded", "x"],
       ["degradedWindow", 0],
@@ -440,6 +446,7 @@ describe("SessionLcm.resolveConfig properties", () => {
       "softRatio",
       "maxExpandChars",
       "summarizeTimeoutMs",
+      "summaryMaxOutputTokens",
       "shadowBudgetTokens",
       "headlessOnDegraded",
       "degradedWindow",
@@ -520,6 +527,7 @@ describe("ConfigObservers.lcm", () => {
             softRatio: 0.6,
             maxExpandChars: 12000,
             summarizeTimeoutMs: 24_000,
+            summaryMaxOutputTokens: 16_384,
             shadowBudgetTokens: 1000,
             headlessOnDegraded: "fail",
             degradedWindow: 10,
@@ -552,6 +560,7 @@ describe("ConfigObservers.lcm", () => {
           softRatio: 0.6,
           maxExpandChars: 12000,
           summarizeTimeoutMs: 24_000,
+          summaryMaxOutputTokens: 16_384,
           shadowBudgetTokens: 1000,
           headlessOnDegraded: "fail",
           degradedWindow: 10,

@@ -528,9 +528,9 @@ export const layer = Layer.effect(
           )
         }
         return Effect.gen(function* () {
-          const prepared = yield* prepareSummary(context, input.prompt, input.summaryTokens)
-          // `summaryTokens` bounds the visible summary; the completion limit is capped at 4096 to bound
-          // the fail-closed output reserve, while still leaving room for reasoning before visible text.
+          const prepared = yield* prepareSummary(context, input.prompt, input.summaryTokens, input.maxOutputTokens)
+          // `summaryTokens` bounds the visible summary; `maxOutputTokens` is the completion budget
+          // (reasoning + visible summary) from compaction.lcm.summaryMaxOutputTokens.
           const request: LLMRequest = prepared.request
           const reply = yield* lcmStream(context, request, prepared, attemptUsage)
           const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)
@@ -1180,7 +1180,12 @@ export const layer = Layer.effect(
      * and harness system/instruction scaffold (~11.5k tokens per call) are left out; `summaryPrompt` goes out as the
      * single user message.
      */
-    const prepareSummary = (context: SessionContext.Loaded, prompt: string, summaryTokens: number) => {
+    const prepareSummary = (
+      context: SessionContext.Loaded,
+      prompt: string,
+      summaryTokens: number,
+      maxOutputTokens: number,
+    ) => {
       const affinity = SessionAffinity.get(context.session)
       const base = ai.request({
         model: context.model.model,
@@ -1197,7 +1202,7 @@ export const layer = Layer.effect(
         },
         cache: context.model.cache?.ttl === undefined ? undefined : { ttl: context.model.cache.ttl },
         maxTokens: Math.min(
-          SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS,
+          maxOutputTokens,
           SessionModelRequest.outputLimit(context.model.limit, {
             measured: summaryTokens,
             estimated: 0,
