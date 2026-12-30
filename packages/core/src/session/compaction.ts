@@ -81,7 +81,9 @@ const lcmDetails = (
   ...(result.prefixRewrittenAtCompaction !== undefined
     ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
     : {}),
-  ...(result.reason === "budget-exceeded" || result.reason === "interrupted" ? { reason: result.reason } : {}),
+  ...(result.reason === "budget-exceeded" || result.reason === "interrupted" || result.reason === "timeout"
+    ? { reason: result.reason }
+    : {}),
 })
 
 /** A prompt's size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
@@ -452,7 +454,7 @@ export const layer = Layer.effect(
         billedTokens: result.billedTokensSpent ?? 0,
         billedTokensSpent: result.billedTokensSpent ?? 0,
         attempts: result.attempts ?? 0,
-        ...(result.reason === "budget-exceeded" || result.reason === "interrupted"
+        ...(result.reason === "budget-exceeded" || result.reason === "interrupted" || result.reason === "timeout"
           ? { reason: result.reason }
           : {}),
         ...(result.digest ? { digest: result.digest } : {}),
@@ -538,11 +540,19 @@ export const layer = Layer.effect(
           if (!validated.ok) return { ok: false as const, reason: validated.reason, usage: recorded() }
           return { ok: true as const, text: validated.text, usage: recorded() }
         }).pipe(
-          Effect.catch(() =>
-            Effect.logWarning("LCM summary call failed", { sessionID: context.session.id }).pipe(
-              Effect.as<SessionLcm.SummaryOutcome>({ ok: false, reason: "error", usage: recorded() }),
-            ),
-          ),
+          Effect.catch((cause) => {
+            // 429/5xx are transient: bounded backoff retries them inside the shared deadline.
+            const status = cause instanceof AIError ? cause.status : undefined
+            const retryable = status === 429 || (status !== undefined && status >= 500)
+            return Effect.logWarning("LCM summary call failed", { sessionID: context.session.id }).pipe(
+              Effect.as<SessionLcm.SummaryOutcome>({
+                ok: false,
+                reason: "error",
+                ...(retryable ? { retryable: true } : {}),
+                usage: recorded(),
+              }),
+            )
+          }),
           Effect.ensuring(Effect.sync(() => usage.push(...attemptUsage))),
         )
       }

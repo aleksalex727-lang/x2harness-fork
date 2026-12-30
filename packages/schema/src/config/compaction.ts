@@ -39,6 +39,12 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedStopConsecutive: PositiveInt.pipe(optional),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
   maxBilledTokens: PositiveInt.pipe(optional),
+  summaryConcurrency: PositiveInt.pipe(optional).annotate({
+    description: "Maximum number of independent LCM summary calls running at once (default: 2).",
+  }),
+  maxCompactionMs: PositiveInt.pipe(optional).annotate({
+    description: "Hard deadline for one LCM compaction in milliseconds (default: 180000).",
+  }),
 }) {}
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({

@@ -61,6 +61,7 @@ let compactCalls = 0
 let summaryUsage: ((request: LLMRequest) => Record<string, number> | undefined) | undefined
 let summaryErrorWithUsage: ((request: LLMRequest) => boolean) | undefined
 let onSummaryStart: ((request: LLMRequest) => void) | undefined
+let onSummaryInterrupt: ((request: LLMRequest) => void) | undefined
 let summaryDoubleFinish = false
 
 const summaryModel = languageModel({
@@ -159,7 +160,11 @@ const fakeClient = TestAI.layer({
         : []),
     )
     return streamDelay > 0
-      ? Stream.fromEffect(Effect.sleep(streamDelay)).pipe(Stream.drain, Stream.concat(finish))
+      ? Stream.fromEffect(
+          Effect.sleep(streamDelay).pipe(
+            Effect.onInterrupt(() => Effect.sync(() => onSummaryInterrupt?.(request))),
+          ),
+        ).pipe(Stream.drain, Stream.concat(finish))
       : finish
   },
   generate: () => Effect.die("unused"),
@@ -233,6 +238,7 @@ const resetFake = () =>
     summaryUsage = undefined
     summaryErrorWithUsage = undefined
     onSummaryStart = undefined
+    onSummaryInterrupt = undefined
     summaryDoubleFinish = false
   })
 
@@ -2230,7 +2236,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       yield* resetFake()
-      yield* configureLcm({ chunkTokens: 35, summaryTokens: 120, maxBilledTokens: 175_000 })
+      yield* configureLcm({ chunkTokens: 35, summaryTokens: 120, maxBilledTokens: 175_000, summaryConcurrency: 1 })
       streamDelay = 200
       const sessionID = Session.ID.make("ses_lcm_interrupt_budget")
       const session = yield* insertSession(sessionID)
@@ -2583,5 +2589,371 @@ it.effect("Minor 3: multiple finish events in one summary call are all billed", 
       lcm: { billedTokens: first + second, attempts: 1 },
     })
     expect(ended.data.text).toBeDefined()
+  }),
+)
+
+it.live("P1.2: summaryConcurrency=2 overlaps calls and keeps input order on reverse completion", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 50_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_parallel")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " par-1"),
+      textAssistant(tokenText(40) + " par-2"),
+      textUser(tokenText(40) + " par-3"),
+      textAssistant(tokenText(40) + " par-4"),
+      textUser(tokenText(40) + " par-5"),
+      textAssistant(tokenText(40) + " par-6"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const firstStarted = yield* Deferred.make<void>()
+    const secondStarted = yield* Deferred.make<void>()
+    const secondDone = yield* Deferred.make<void>()
+    let active = 0
+    let maxActive = 0
+    const tags: string[] = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.gen(function* () {
+        const tag = /par-(\d+)/.exec(input.prompt)?.[1] ?? "?"
+        const index = tags.length
+        tags.push(tag)
+        active++
+        maxActive = Math.max(maxActive, active)
+        if (index === 0) {
+          Deferred.doneUnsafe(firstStarted, Effect.void)
+          yield* Deferred.await(secondStarted).pipe(Effect.timeout("500 millis"), Effect.ignore)
+          yield* Deferred.await(secondDone).pipe(Effect.timeout("500 millis"), Effect.ignore)
+        } else if (index === 1) {
+          Deferred.doneUnsafe(secondStarted, Effect.void)
+          yield* Deferred.await(firstStarted).pipe(Effect.timeout("500 millis"), Effect.ignore)
+          Deferred.doneUnsafe(secondDone, Effect.void)
+        }
+        active--
+        return {
+          ok: true as const,
+          text: `summary-${tag}`,
+          usage: { input: 10, cacheRead: 0, cacheWrite: 0, output: 2, reasoning: 0 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(result.status).toBe("completed")
+    expect(maxActive).toBe(2)
+    const chunks = SessionLcm.planLeaves(messages, [], {}, 40, 130).chunks
+    expect(chunks.length).toBeGreaterThanOrEqual(2)
+    expect(tags).toHaveLength(chunks.length)
+    const doc = (yield* SessionLcm.readDocument(sessionID)).doc
+    expect(doc.roots).toEqual(chunks.map((_, index) => `s${index + 1}`))
+    // Reverse completion must not change the summary or provenance order of input chunks.
+    expect(doc.nodes["s1"]!.summary).toBe(`summary-${tags[0]}`)
+    expect(doc.nodes["s2"]!.summary).toBe(`summary-${tags[1]}`)
+    expect(doc.nodes["s1"]!.messageIds).toEqual(chunks[0]!.messageIds)
+    expect(doc.nodes["s2"]!.messageIds).toEqual(chunks[1]!.messageIds)
+    expect(result.attempts).toBe(chunks.length)
+    expect(result.billedTokensSpent).toBe(chunks.length * 12)
+  }),
+)
+
+it.live("P1.2: summaryConcurrency=1 serializes independent summary calls", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 1,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 50_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_serial")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " ser-1"),
+      textAssistant(tokenText(40) + " ser-2"),
+      textUser(tokenText(40) + " ser-3"),
+      textAssistant(tokenText(40) + " ser-4"),
+      textUser(tokenText(40) + " ser-5"),
+      textAssistant(tokenText(40) + " ser-6"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    let active = 0
+    let maxActive = 0
+    const tags: string[] = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.gen(function* () {
+        tags.push(/ser-(\d+)/.exec(input.prompt)?.[1] ?? "?")
+        active++
+        maxActive = Math.max(maxActive, active)
+        yield* Effect.sleep("10 millis")
+        active--
+        return { ok: true as const, text: "serial summary" }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(result.status).toBe("completed")
+    const chunks = SessionLcm.planLeaves(messages, [], {}, 40, 130).chunks
+    expect(chunks.length).toBeGreaterThanOrEqual(2)
+    expect(tags).toHaveLength(chunks.length)
+    expect(maxActive).toBe(1)
+  }),
+)
+
+it.live("P1.2: retryable 429/5xx failures use bounded exponential backoff billed to the cap", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 50_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_backoff")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " backoff-1"),
+      textAssistant(tokenText(40) + " backoff-2"),
+      textUser(tokenText(40) + " backoff-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const at: number[] = []
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        at.push(Date.now())
+        if (at.length <= 2)
+          return {
+            ok: false as const,
+            reason: "error" as const,
+            retryable: true,
+            usage: { input: 100, cacheRead: 10, cacheWrite: 0, output: 5, reasoning: 0 },
+          }
+        return {
+          ok: true as const,
+          text: "recovered summary",
+          usage: { input: 200, cacheRead: 0, cacheWrite: 0, output: 10, reasoning: 0 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(result.status).toBe("completed")
+    expect(at).toHaveLength(3)
+    expect(result.attempts).toBe(3)
+    expect(result.billedTokensSpent).toBe(115 + 115 + 210)
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(200)
+    expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(450)
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.metrics).toMatchObject({ billedTokensSpent: 440, attempts: 3 })
+  }),
+)
+
+it.live("P1.2: persistent rate limits stop after two retries per level", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 50_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_backoff_cap")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " limit-1"),
+      textAssistant(tokenText(40) + " limit-2"),
+      textUser(tokenText(40) + " limit-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    let calls = 0
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        calls++
+        return {
+          ok: false as const,
+          reason: "error" as const,
+          retryable: true,
+          usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 5, reasoning: 0 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(calls).toBe(6)
+    expect(result.attempts).toBe(6)
+    expect(result.billedTokensSpent).toBe(630)
+    expect(result.degradedCount).toBe(1)
+  }),
+  { timeout: 15_000 },
+)
+
+it.live("P1.2: backoff stays inside the shared deadline and never launches a retry past it", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 400,
+      maxBilledTokens: 50_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_backoff_deadline")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " bdl-1"),
+      textAssistant(tokenText(40) + " bdl-2"),
+      textUser(tokenText(40) + " bdl-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const startedAt = Date.now()
+    let calls = 0
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        calls++
+        return {
+          ok: false as const,
+          reason: "error" as const,
+          retryable: true,
+          usage: { input: 100, cacheRead: 0, cacheWrite: 0, output: 5, reasoning: 0 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    const elapsed = Date.now() - startedAt
+    expect(result.status).toBe("completed")
+    expect(result.reason).not.toBe("timeout")
+    expect(calls).toBe(3)
+    expect(result.attempts).toBe(3)
+    expect(elapsed).toBeLessThan(400)
+  }),
+  { timeout: 10_000 },
+)
+
+it.live("P1.2: maxCompactionMs stops with degraded/timeout, cancels in-flight, keeps KV and skips native", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 120,
+      maxBilledTokens: 175_000,
+    })
+    streamDelay = 10_000
+    const sessionID = Session.ID.make("ses_lcm_deadline")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " deadline-1"),
+      textAssistant(tokenText(40) + " deadline-2"),
+      textUser(tokenText(40) + " deadline-3"),
+      textAssistant(tokenText(40) + " deadline-4"),
+      textUser(tokenText(40) + " deadline-5"),
+      textAssistant(tokenText(40) + " deadline-6"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    const controlBefore = yield* SessionLcm.readControl(sessionID)
+    let interrupted = 0
+    onSummaryInterrupt = () => {
+      interrupted++
+    }
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "auto", context: loaded(session, messages), estimate: { measured: 200_000, estimated: 200_000 } }),
+    )
+    expect(outcome.status).toBe("failed")
+    if (outcome.status !== "failed") return
+    expect(outcome.error.message).toContain("timeout")
+    expect(compactCalls).toBe(0)
+    expect(requests.length).toBeLessThanOrEqual(2)
+    expect(interrupted).toBeGreaterThanOrEqual(1)
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+    expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+    const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
+    const billed = failed.metadata!.billedTokensSpent as number
+    expect(billed).toBeGreaterThan(30_000)
+    expect(failed.metadata).toMatchObject({
+      reason: "timeout",
+      degraded: true,
+      billedTokens: billed,
+      billedTokensSpent: billed,
+      attempts: requests.length,
+      lcm: { billedTokens: billed, attempts: requests.length, reason: "timeout", degraded: true },
+    })
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, messages, 40))
+    expect(status.metrics).toMatchObject({
+      billedTokensSpent: billed,
+      attempts: requests.length,
+      reason: "timeout",
+    })
+  }),
+  { timeout: 15_000 },
+)
+
+it.live("P1.2: timeout before any summary call reports 0/0/timeout without stale metrics", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxCompactionMs: 1 })
+    const sessionID = Session.ID.make("ses_lcm_deadline_zero")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " zero-1"),
+      textAssistant(tokenText(40) + " zero-2"),
+      textUser(tokenText(40) + " zero-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "auto", context: loaded(session, messages), estimate: { measured: 200_000, estimated: 200_000 } }),
+    )
+    expect(outcome.status).toBe("failed")
+    const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
+    expect(failed.metadata).toMatchObject({
+      reason: "timeout",
+      billedTokens: 0,
+      billedTokensSpent: 0,
+      attempts: 0,
+      lcm: { billedTokens: 0, attempts: 0, reason: "timeout" },
+    })
+    expect((yield* lcm.status(sessionID, messages, 40)).metrics).toMatchObject({
+      billedTokensSpent: 0,
+      attempts: 0,
+      reason: "timeout",
+    })
+    expect(requests).toHaveLength(0)
+    expect(compactCalls).toBe(0)
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
   }),
 )

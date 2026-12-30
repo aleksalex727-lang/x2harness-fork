@@ -119,6 +119,10 @@ export const lcm = observer({
             ? {}
             : { contextScaffoldTokens: compaction.lcm.contextScaffoldTokens }),
           ...(compaction.lcm?.maxBilledTokens === undefined ? {} : { maxBilledTokens: compaction.lcm.maxBilledTokens }),
+          ...(compaction.lcm?.summaryConcurrency === undefined
+            ? {}
+            : { summaryConcurrency: compaction.lcm.summaryConcurrency }),
+          ...(compaction.lcm?.maxCompactionMs === undefined ? {} : { maxCompactionMs: compaction.lcm.maxCompactionMs }),
         })
       }
     }),

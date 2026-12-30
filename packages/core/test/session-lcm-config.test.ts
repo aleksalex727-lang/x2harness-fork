@@ -105,6 +105,26 @@ describe("SessionLcmState schemas", () => {
     })
     expect(status.engine).toBe("lcm")
     expect(status.degraded.share).toBe(0.2)
+    for (const reason of ["budget-exceeded", "interrupted", "timeout"] as const) {
+      const decoded = Schema.decodeUnknownOption(SessionLcmState.Status)({
+        engine: "lcm",
+        configuredEngine: "lcm",
+        manualOnly: false,
+        roots: [],
+        nodes: [],
+        tokensEstimated: 0,
+        degraded: { total: 0, window: 0, share: 0, consecutive: 0, stop: false },
+        metrics: {
+          compactions: 0,
+          degradedCount: 0,
+          expandCalls: 0,
+          expandHits: 0,
+          shadowTokensUsed: 0,
+          reason,
+        },
+      })
+      expect(decoded._tag).toBe("Some")
+    }
   })
 
   test("rejects invalid version, node id and kind, and strips extra fields", () => {
@@ -235,6 +255,8 @@ describe("SessionLcm.resolveConfig", () => {
       degradedStopConsecutive: 2,
       contextScaffoldTokens: 20_565,
       maxBilledTokens: 175_000,
+      summaryConcurrency: 2,
+      maxCompactionMs: 180_000,
     })
     expect("keepTokens" in resolved.config).toBe(false)
   })
@@ -297,6 +319,12 @@ describe("SessionLcm.resolveConfig", () => {
       ["maxBilledTokens", 0],
       ["maxBilledTokens", -1],
       ["maxBilledTokens", 1.5],
+      ["summaryConcurrency", 0],
+      ["summaryConcurrency", -1],
+      ["summaryConcurrency", 1.5],
+      ["maxCompactionMs", 0],
+      ["maxCompactionMs", -1],
+      ["maxCompactionMs", 1.5],
     ]
     for (const [option, value] of cases) {
       const settings = { ...SessionLcm.DEFAULT_SETTINGS, engine: "lcm" as const, [option]: value }
@@ -335,6 +363,8 @@ describe("SessionLcm.resolveConfig properties", () => {
       "degradedStopShare",
       "degradedStopConsecutive",
       "maxBilledTokens",
+      "summaryConcurrency",
+      "maxCompactionMs",
     ]
     let seed = 7
     const next = () => {
@@ -408,6 +438,8 @@ describe("ConfigObservers.lcm", () => {
             degradedStopConsecutive: 3,
             contextScaffoldTokens: 12_000,
             maxBilledTokens: 90_000,
+            summaryConcurrency: 4,
+            maxCompactionMs: 120_000,
           },
         }),
       ])
@@ -433,6 +465,8 @@ describe("ConfigObservers.lcm", () => {
           degradedStopConsecutive: 3,
           contextScaffoldTokens: 12_000,
           maxBilledTokens: 90_000,
+          summaryConcurrency: 4,
+          maxCompactionMs: 120_000,
         },
       })
     }),

@@ -8,7 +8,7 @@ import type { SessionError } from "@opencode/schema/session-error"
 import type { Engine, HeadlessOnDegraded, Mode } from "@opencode/schema/session-lcm"
 import { SessionLcmState } from "@opencode/schema/session-lcm"
 import { Tool } from "@opencode/schema/tool"
-import { Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Layer, Option, Schema, Scope } from "effect"
+import { Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope } from "effect"
 import { CodeModeAgents } from "../codemode/agents.js"
 import { Database } from "../database/database.js"
 import { Form } from "../form.js"
@@ -38,6 +38,8 @@ export type Settings = {
   degradedStopConsecutive: number
   contextScaffoldTokens: number
   maxBilledTokens: number
+  summaryConcurrency: number
+  maxCompactionMs: number
 }
 
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
@@ -59,7 +61,18 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedStopConsecutive: 2,
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
   maxBilledTokens: 175_000,
+  summaryConcurrency: 2,
+  maxCompactionMs: 180_000,
 }
+
+/** Bounded retry policy for transient 429/5xx summary failures, inside the compaction deadline. */
+export const MAX_SUMMARY_RETRIES = 2
+export const SUMMARY_RETRY_BASE_MS = 250
+export const SUMMARY_RETRY_MAX_MS = 2_000
+/** Grace window for in-flight calls to report usage before forced cancellation. */
+export const USAGE_DRAIN_MS = 5_000
+
+export type CompactionDeadline = { readonly endsAt: number }
 
 export type Editor = {
   configure: (settings: Partial<Settings>) => void
@@ -138,6 +151,8 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.degradedStopConsecutive, 1)) return "degradedStopConsecutive"
   if (!isInt(settings.contextScaffoldTokens, 0)) return "contextScaffoldTokens"
   if (!isInt(settings.maxBilledTokens, 1)) return "maxBilledTokens"
+  if (!isInt(settings.summaryConcurrency, 1)) return "summaryConcurrency"
+  if (!isInt(settings.maxCompactionMs, 1)) return "maxCompactionMs"
   return undefined
 }
 
@@ -180,7 +195,7 @@ export const FALLBACK_MAX_OUTPUT_TOKENS = 32_000
 export type CompactionBudgetSnapshot = {
   readonly billedTokensSpent: number
   readonly attempts: number
-  readonly reason?: "budget-exceeded" | "interrupted"
+  readonly reason?: "budget-exceeded" | "interrupted" | "timeout"
 }
 
 /** One compaction's billed-token budget: reserve before each call, replace with usage fact on response. */
@@ -219,9 +234,11 @@ export const createBudget = (
     onChange?.(snapshot())
   }
   const wrap =
-    (call: SummaryCall): SummaryCall =>
+    (call: SummaryCall, deadline?: CompactionDeadline): SummaryCall =>
     (input) =>
       Effect.gen(function* () {
+        if (deadline && (yield* Clock.currentTimeMillis) >= deadline.endsAt)
+          return { ok: false as const, reason: "timeout" as const }
         const reserved = reserve(input.prompt)
         if (reserved === undefined)
           return yield* Effect.fail(new BudgetExceeded(spentActual + reservedInFlight, limit, attempts))
@@ -249,7 +266,13 @@ export type SummaryCallInput = {
 
 export type SummaryOutcome =
   | { readonly ok: true; readonly text: string; readonly usage?: SummaryUsage }
-  | { readonly ok: false; readonly reason: "error" | "empty" | "invalid" | "timeout"; readonly usage?: SummaryUsage }
+  | {
+      readonly ok: false
+      readonly reason: "error" | "empty" | "invalid" | "timeout"
+      readonly usage?: SummaryUsage
+      /** Transient 429/5xx failure eligible for bounded exponential backoff. */
+      readonly retryable?: boolean
+    }
 
 export type SummaryCall = (input: SummaryCallInput) => Effect.Effect<SummaryOutcome, BudgetExceeded>
 
@@ -285,6 +308,7 @@ export type CompactResult = {
     | "degraded"
     | "budget-exceeded"
     | "interrupted"
+    | "timeout"
     | Extract<SummaryOutcome, { ok: false }>["reason"]
   readonly error?: SessionError.Error
   readonly degradedStop?: boolean
@@ -365,9 +389,10 @@ export const buildLeaves = (
   chunks: ReadonlyArray<Chunk>,
   messageById: ReadonlyMap<string, SessionMessage.Info>,
   summarizeUnit: ReturnType<typeof makeSummarizer>,
-  config: Pick<LcmConfig, "summaryTokens">,
+  config: Pick<LcmConfig, "summaryTokens"> & { readonly summaryConcurrency?: number },
   model?: SessionLcmState.ModelRef,
 ) =>
+  // forEach preserves input order regardless of completion order, fixing provenance and root order.
   Effect.forEach(chunks, (chunk) =>
     Effect.gen(function* () {
       if (chunk.longMessage && chunk.slices) {
@@ -405,14 +430,16 @@ export const buildLeaves = (
         ...(model ? { model } : {}),
       } satisfies LeafNodeInput
     }),
+    { concurrency: Math.max(1, config.summaryConcurrency ?? DEFAULT_SETTINGS.summaryConcurrency) },
   )
 
 /** Shared L1 -> L2 -> L3 (0 LLM calls) escalation for native LCM and shadow compaction. */
 export const makeSummarizer = (
   summarize: SummaryCall,
   config: Pick<LcmConfig, "summaryTokens" | "summarizeTimeoutMs">,
+  deadline?: CompactionDeadline,
 ) => {
-  const attempt = (level: 1 | 2, messageIds: string[], text: string) =>
+  const once = (level: 1 | 2, messageIds: string[], text: string) =>
     Effect.gen(function* () {
       const outcome = yield* summarize({
         level,
@@ -429,6 +456,21 @@ export const makeSummarizer = (
         }),
       )
       return outcome.ok ? validateSummary(level, outcome.text, config.summaryTokens) : outcome
+    })
+
+  const attempt = (level: 1 | 2, messageIds: string[], text: string) =>
+    Effect.gen(function* () {
+      for (let retry = 0; ; retry++) {
+        const outcome: SummaryOutcome = yield* once(level, messageIds, text)
+        if (outcome.ok || outcome.retryable !== true || retry >= MAX_SUMMARY_RETRIES) return outcome
+        const remaining = deadline
+          ? deadline.endsAt - (yield* Clock.currentTimeMillis)
+          : Number.POSITIVE_INFINITY
+        const delay = Math.min(SUMMARY_RETRY_BASE_MS * 2 ** retry, SUMMARY_RETRY_MAX_MS)
+        // Backoff never sleeps past the shared deadline and never launches a retry after it.
+        if (remaining <= delay) return outcome
+        yield* Effect.sleep(Duration.millis(delay))
+      }
     })
 
   return (
@@ -931,6 +973,7 @@ export const layer = Layer.effect(
     const active = new Map<string, Deferred.Deferred<void>>()
     const expandMetrics = new Map<string, { calls: number; hits: number }>()
     const lastCompaction = new Map<string, CompactionBudgetSnapshot>()
+    const compactionStartedAt = new Map<string, number>()
     const layerScope = yield* Scope.Scope
 
     const isHeadless = (sessionID: Session.ID) =>
@@ -1031,7 +1074,7 @@ export const layer = Layer.effect(
               lastCompaction.set(input.sessionID, {
                 billedTokensSpent: spent?.billedTokensSpent ?? 0,
                 attempts: spent?.attempts ?? 0,
-                ...(result.reason === "budget-exceeded" || result.reason === "interrupted"
+                ...(result.reason === "budget-exceeded" || result.reason === "interrupted" || result.reason === "timeout"
                   ? { reason: result.reason }
                   : {}),
               })
@@ -1054,6 +1097,11 @@ export const layer = Layer.effect(
             const messageById = new Map<string, SessionMessage.Info>(messages.map((message) => [message.id, message]))
             // Bind the budget snapshot to this compaction attempt before any reserve; skipped runs leave it intact.
             lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0 })
+            const startedAt = Math.min(
+              yield* Clock.currentTimeMillis,
+              compactionStartedAt.get(sessionID) ?? Number.MAX_SAFE_INTEGER,
+            )
+            const deadline: CompactionDeadline = { endsAt: startedAt + resolved.config.maxCompactionMs }
             const runBudget = createBudget(
               resolved.config.maxBilledTokens,
               (prompt) =>
@@ -1066,7 +1114,7 @@ export const layer = Layer.effect(
                 }),
             )
             budget = runBudget
-            const summarizeUnit = makeSummarizer(runBudget.wrap(input.summarize), resolved.config)
+            const summarizeUnit = makeSummarizer(runBudget.wrap(input.summarize, deadline), resolved.config, deadline)
             const summary = (
               result: CompactResult,
               nodesIn: Record<string, SessionLcmState.Node> = doc.nodes,
@@ -1079,7 +1127,7 @@ export const layer = Layer.effect(
               return {
                 ...result,
                 nodes,
-                degraded: degradedCount > 0,
+                degraded: degradedCount > 0 || result.degraded === true,
                 degradedCount,
                 tokensWas,
                 tokensBecame,
@@ -1098,6 +1146,19 @@ export const layer = Layer.effect(
                 error: { type: "compaction.failed", message: cause.message },
               }
             }
+            const timeoutFailure = (): CompactResult =>
+              summary(
+                {
+                  status: "failed",
+                  reason: "timeout",
+                  degraded: true,
+                  error: {
+                    type: "compaction.failed",
+                    message: `LCM compaction timeout after ${resolved.config.maxCompactionMs} ms`,
+                  },
+                },
+                doc.nodes,
+              )
 
             // Reconciliation stays in memory until the single CAS: a budget refusal must never mutate KV.
             const working = reconcileHistory(doc, messages).doc
@@ -1123,16 +1184,36 @@ export const layer = Layer.effect(
             }
 
             // Every leaf and condensation call finishes within the cap before the single final CAS.
-            const built = yield* Effect.gen(function* () {
+            const work = Effect.gen(function* () {
               const leaves = yield* buildLeaves(chunks, messageById, summarizeUnit, resolved.config, input.model)
               const applied = applyLeafNodes(working, leaves, control)
               // Condensation is allowed only at the compaction epoch boundary, before CAS.
-              const condensed = yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
-              const saved = yield* commit(condensed.doc)
-              return { condensed, saved }
+              return yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
             }).pipe(Effect.catchTag("BudgetExceeded", (cause) => Effect.succeed(budgetFailure(cause))))
-            if ("status" in built) return built
-            const { condensed, saved } = built
+
+            if ((yield* Clock.currentTimeMillis) >= deadline.endsAt) return timeoutFailure()
+            const fiber = yield* work.pipe(Effect.forkChild({ startImmediately: true }))
+            const remaining = Math.max(0, deadline.endsAt - (yield* Clock.currentTimeMillis))
+            const settled = yield* Fiber.join(fiber).pipe(
+              Effect.timeoutOrElse({
+                duration: Duration.millis(remaining),
+                orElse: () => Effect.succeed(undefined),
+              }),
+            )
+            if (settled === undefined) {
+              // Bounded grace for in-flight usage before forced cancellation; deadline never commits KV.
+              const drained = yield* Fiber.join(fiber).pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(USAGE_DRAIN_MS),
+                  orElse: () => Effect.succeed(undefined),
+                }),
+              )
+              if (drained === undefined) yield* Fiber.interrupt(fiber)
+              return timeoutFailure()
+            }
+            if ("status" in settled) return settled
+            const condensed = settled
+            const saved = yield* commit(condensed.doc)
             if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, working.nodes)
             const rendered = renderContext(messages, saved.doc, input.keepTokens)
             const degradedCount = Object.values(saved.doc.nodes).filter((node) => node.degraded).length
@@ -1370,6 +1451,7 @@ export const layer = Layer.effect(
         yield* clearRebuildFailure(sessionID)
         expandMetrics.delete(sessionID)
         lastCompaction.delete(sessionID)
+        compactionStartedAt.delete(sessionID)
       })
 
     const visibleDocument = (sessionID: Session.ID) =>
@@ -1474,9 +1556,10 @@ export const layer = Layer.effect(
       resolve,
       // Provisional interrupted reason: record() replaces it with the real outcome; an early interrupt keeps it.
       beginCompaction: (sessionID) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           const previous = lastCompaction.get(sessionID)
           lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })
+          compactionStartedAt.set(sessionID, yield* Clock.currentTimeMillis)
           return previous
         }),
       restoreCompactionMetrics: (sessionID, snapshot) =>
