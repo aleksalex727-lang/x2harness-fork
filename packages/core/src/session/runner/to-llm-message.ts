@@ -21,6 +21,7 @@ import { SessionMessage } from "../message.js"
 import { SessionCompactionBackground } from "../compaction-background.js"
 import { SessionCompactionSubagents } from "../compaction-subagents.js"
 import { SessionHistory } from "../history.js"
+import { type TailTruncationRule, TAIL_TRUNCATION_OFF, truncateTailMessages } from "../lcm.js"
 import { SessionRecentText } from "../recent-text.js"
 import type { FileAttachment, Prompt } from "@opencode/schema/prompt"
 
@@ -448,4 +449,9 @@ export const toLLMMessages = (
   paths?: AttachmentPaths,
   /** The stored credential serving the request; see {@link SessionHistory.sameCredential}. */
   credentialID?: Credential.ID,
-) => messages.flatMap((message) => toLLMMessage(message, model, metadataKey, paths, credentialID))
+  /** Optional truncation applied only to the outgoing representation; originals are never mutated. */
+  tailRule: TailTruncationRule = TAIL_TRUNCATION_OFF,
+) =>
+  (tailRule === TAIL_TRUNCATION_OFF ? messages : truncateTailMessages(messages, tailRule)).flatMap((message) =>
+    toLLMMessage(message, model, metadataKey, paths, credentialID),
+  )

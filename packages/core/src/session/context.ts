@@ -68,6 +68,8 @@ export interface Loaded {
   readonly tools: Tool.Snapshot
   /** Where pasted attachments are stored, for the request to name; see {@link Interface.attachmentPaths}. */
   readonly attachmentPaths?: AttachmentPaths
+  /** Outgoing-only tail truncation rule when LCM is active; undefined leaves the transcript unchanged. */
+  readonly tailRule?: SessionLcm.TailTruncationRule
 }
 
 /**
@@ -333,7 +335,9 @@ const layer = Layer.effect(
           compaction?.keepTokens() ?? SessionLcm.DEFAULT_KEEP_TOKENS,
         )).messages
       }
-      return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages) }
+      const tailRule =
+        lcmActive && lcm && resolved?.ok === true ? SessionLcm.tailRuleFromSettings(resolved.config) : undefined
+      return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages), tailRule }
     })
 
     const replay = Effect.fn("SessionContext.replay")(function* (

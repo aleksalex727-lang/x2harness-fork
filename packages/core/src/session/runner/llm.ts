@@ -358,6 +358,7 @@ const layer = Layer.effect(
           initial: loaded.initial,
           messages: loaded.messages,
           attachmentPaths: loaded.attachmentPaths,
+          tailRule: loaded.tailRule,
         })
         const prepared = yield* context.request
           .primary({

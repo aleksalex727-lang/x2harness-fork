@@ -49,6 +49,15 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   precompute: Schema.Boolean.pipe(optional).annotate({
     description: "Allow idempotent deferred background LCM precompute (default: false; gated by double-billing test).",
   }),
+  tailToolMaxAgeMessages: NonNegativeInt.pipe(optional).annotate({
+    description: "Replace tail tool results at least N displayed messages old with an omission marker (0 disables; R4=2).",
+  }),
+  tailToolMaxTokens: NonNegativeInt.pipe(optional).annotate({
+    description: "Cap each newer tail tool result at this many g0-v1 tokens (0 disables; R4=800).",
+  }),
+  tailReasoningMaxTokens: NonNegativeInt.pipe(optional).annotate({
+    description: "Cap each tail assistant reasoning section at this many g0-v1 tokens (0 disables).",
+  }),
 }) {}
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({

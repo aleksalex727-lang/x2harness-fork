@@ -260,6 +260,9 @@ describe("SessionLcm.resolveConfig", () => {
       summaryConcurrency: 2,
       maxCompactionMs: 180_000,
       precompute: false,
+      tailToolMaxAgeMessages: 0,
+      tailToolMaxTokens: 0,
+      tailReasoningMaxTokens: 0,
     })
     expect("keepTokens" in resolved.config).toBe(false)
   })
@@ -332,6 +335,12 @@ describe("SessionLcm.resolveConfig", () => {
       ["maxCompactionMs", 1.5],
       ["precompute", "true"],
       ["precompute", 1],
+      ["tailToolMaxAgeMessages", -1],
+      ["tailToolMaxAgeMessages", 1.5],
+      ["tailToolMaxTokens", -1],
+      ["tailToolMaxTokens", 0.5],
+      ["tailReasoningMaxTokens", -1],
+      ["tailReasoningMaxTokens", 2.5],
     ]
     for (const [option, value] of cases) {
       const settings = { ...SessionLcm.DEFAULT_SETTINGS, engine: "lcm" as const, [option]: value }
@@ -374,6 +383,10 @@ describe("SessionLcm.resolveConfig properties", () => {
       "summaryConcurrency",
       "maxCompactionMs",
       "precompute",
+      "contextScaffoldTokens",
+      "tailToolMaxAgeMessages",
+      "tailToolMaxTokens",
+      "tailReasoningMaxTokens",
     ]
     let seed = 7
     const next = () => {
@@ -451,6 +464,9 @@ describe("ConfigObservers.lcm", () => {
             summaryConcurrency: 4,
             maxCompactionMs: 120_000,
             precompute: true,
+            tailToolMaxAgeMessages: 2,
+            tailToolMaxTokens: 800,
+            tailReasoningMaxTokens: 0,
           },
         }),
       ])
@@ -480,6 +496,9 @@ describe("ConfigObservers.lcm", () => {
           summaryConcurrency: 4,
           maxCompactionMs: 120_000,
           precompute: true,
+          tailToolMaxAgeMessages: 2,
+          tailToolMaxTokens: 800,
+          tailReasoningMaxTokens: 0,
         },
       })
     }),

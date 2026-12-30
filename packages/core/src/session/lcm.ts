@@ -42,6 +42,9 @@ export type Settings = {
   summaryConcurrency: number
   maxCompactionMs: number
   precompute: boolean
+  tailToolMaxAgeMessages: number
+  tailToolMaxTokens: number
+  tailReasoningMaxTokens: number
 }
 
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
@@ -67,7 +70,29 @@ export const DEFAULT_SETTINGS: Settings = {
   summaryConcurrency: 2,
   maxCompactionMs: 180_000,
   precompute: false,
+  tailToolMaxAgeMessages: 0,
+  tailToolMaxTokens: 0,
+  tailReasoningMaxTokens: 0,
 }
+
+/** R4-style truncation of the outgoing tail representation; all zeros means disabled. */
+export type TailTruncationRule = {
+  readonly toolMaxAgeMessages: number
+  readonly toolMaxTokens: number
+  readonly reasoningMaxTokens: number
+}
+
+export const TAIL_TRUNCATION_OFF: TailTruncationRule = {
+  toolMaxAgeMessages: 0,
+  toolMaxTokens: 0,
+  reasoningMaxTokens: 0,
+}
+
+export const tailRuleFromSettings = (settings: Settings): TailTruncationRule => ({
+  toolMaxAgeMessages: settings.tailToolMaxAgeMessages,
+  toolMaxTokens: settings.tailToolMaxTokens,
+  reasoningMaxTokens: settings.tailReasoningMaxTokens,
+})
 
 /** Bounded retry policy for transient 429/5xx summary failures, inside the compaction deadline. */
 export const MAX_SUMMARY_RETRIES = 2
@@ -159,6 +184,9 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.summaryConcurrency, 1)) return "summaryConcurrency"
   if (!isInt(settings.maxCompactionMs, 1)) return "maxCompactionMs"
   if (typeof settings.precompute !== "boolean") return "precompute"
+  if (!isInt(settings.tailToolMaxAgeMessages, 0)) return "tailToolMaxAgeMessages"
+  if (!isInt(settings.tailToolMaxTokens, 0)) return "tailToolMaxTokens"
+  if (!isInt(settings.tailReasoningMaxTokens, 0)) return "tailReasoningMaxTokens"
   return undefined
 }
 
@@ -1666,7 +1694,13 @@ export const layer = Layer.effect(
         const history = messages ?? (yield* provideDb(loadSessionMessages(sessionID)))
         // Only engine=lcm sends the LCM block; native/shadow and unresolved configs get an empty doc.
         const effectiveDoc = resolved.ok && resolved.engine === "lcm" ? doc : emptyDocument()
-        const context = contextBreakdown(history, effectiveDoc, keepTokens, settings.contextScaffoldTokens)
+        const context = contextBreakdown(
+          history,
+          effectiveDoc,
+          keepTokens,
+          settings.contextScaffoldTokens,
+          effectiveDoc.roots.length > 0 ? tailRuleFromSettings(settings) : TAIL_TRUNCATION_OFF,
+        )
         const decision = degradedDecision(doc, control, settings)
         const ack = control.degradedAckSeq ?? 0
         const windowIds = Object.keys(doc.nodes)
@@ -1886,8 +1920,11 @@ const CONTEXT_WEIGHTS = Object.freeze({ cyrillic: 0.672, other: 0.231 })
 const CYRILLIC_CHAR = /[\u0400-\u04FF]/u
 const MODEL_DRIFT_TOLERANCE = 0.10
 
+/** Tool parts created by `truncateForPrompt` carry their own omission marker rather than a `[Tool result]: ` prefix. */
+const truncatedToolParts = new WeakSet<object>()
+
 /** Full outgoing representation of one message: untruncated tool results and reasoning included. */
-function messageModelText(message: SessionMessage.Info): string {
+export function messageModelText(message: SessionMessage.Info): string {
   switch (message.type) {
     case "compaction":
     case "system":
@@ -1913,8 +1950,10 @@ function messageModelText(message: SessionMessage.Info): string {
           if (part.type === "reasoning") return [`[Assistant reasoning]: ${part.text}`]
           const input = typeof part.state.input === "string" ? part.state.input : JSON.stringify(part.state.input)
           const call = `[Assistant tool call]: ${part.name}(${input})`
-          if (part.state.status === "completed")
-            return [call, `[Tool result]: ${SessionRecentText.serializeToolContent(part.state.content)}`]
+          if (part.state.status === "completed") {
+            const serialized = SessionRecentText.serializeToolContent(part.state.content)
+            return [call, truncatedToolParts.has(part) ? serialized : `[Tool result]: ${serialized}`]
+          }
           if (part.state.status === "error") return [call, `[Tool error]: ${part.state.error.message}`]
           return [call]
         })
@@ -1939,6 +1978,84 @@ export function estimateTextTokensModel(text: string): number {
 
 export function estimateMessageTokensModel(message: SessionMessage.Info): number {
   return estimateTextTokensModel(messageModelText(message))
+}
+
+/** Same g0-v1 character budgeting as `08_evolution/lcm/tail-pregrade.mjs` `truncateLine`. */
+function truncatedSectionText(body: string, maxTokens: number, label: string): string {
+  const marker = `\n[${label}: ${Math.round(estimateTextTokensModel(body))} tokens omitted]`
+  const markerTokens = estimateTextTokensModel(marker)
+  let kept = ""
+  let tokens = 0
+  for (const char of body) {
+    const weight = CYRILLIC_CHAR.test(char) ? CONTEXT_WEIGHTS.cyrillic : CONTEXT_WEIGHTS.other
+    if (tokens + weight + markerTokens > maxTokens) break
+    kept += char
+    tokens += weight
+  }
+  const omitted = Math.max(0, Math.round(estimateTextTokensModel(body) - tokens))
+  return `${kept}\n[${label}: ${omitted} tokens omitted]`
+}
+
+/**
+ * Truncate one message's outgoing representation without mutating the stored original.
+ * `ageMessages` is the number of displayed messages after this one in the rendered context.
+ */
+export function truncateForPrompt(
+  message: SessionMessage.Info,
+  rule: TailTruncationRule,
+  ageMessages = 0,
+): SessionMessage.Info {
+  if (rule.toolMaxAgeMessages <= 0 && rule.toolMaxTokens <= 0 && rule.reasoningMaxTokens <= 0) return message
+  if (message.type !== "assistant") return message
+  const maxAge = Math.max(0, Math.floor(rule.toolMaxAgeMessages))
+  const toolCap = Math.max(0, Math.floor(rule.toolMaxTokens))
+  const reasoningCap = Math.max(0, Math.floor(rule.reasoningMaxTokens))
+  let changed = false
+  const content: SessionMessage.AssistantContent[] = message.content.map((part) => {
+    if (part.type === "reasoning" && reasoningCap > 0) {
+      if (estimateTextTokensModel(part.text) <= reasoningCap) return part
+      changed = true
+      return { ...part, text: truncatedSectionText(part.text, reasoningCap, "Assistant reasoning truncated") }
+    }
+    if (part.type === "tool" && part.state.status === "completed" && (maxAge > 0 || toolCap > 0)) {
+      const body = SessionRecentText.serializeToolContent(part.state.content)
+      const total = Math.round(estimateTextTokensModel(body))
+      const ageReplaced = maxAge > 0 && ageMessages >= maxAge
+      const omittedText = ageReplaced
+        ? `[Tool result truncated: ${total} tokens omitted (age ${ageMessages} messages)]`
+        : toolCap > 0 && estimateTextTokensModel(body) > toolCap
+          ? truncatedSectionText(body, toolCap, "Tool result truncated")
+          : undefined
+      if (omittedText === undefined) return part
+      changed = true
+      const truncated: SessionMessage.AssistantTool = {
+        ...part,
+        state: { ...part.state, content: [{ type: "text", text: omittedText }] },
+      }
+      if (ageReplaced) truncatedToolParts.add(truncated)
+      return truncated
+    }
+    return part
+  })
+  return changed ? { ...message, content } : message
+}
+
+/** Apply `truncateForPrompt` with pregrade's displayed-message ages to an outgoing message list. */
+export function truncateTailMessages(
+  messages: ReadonlyArray<SessionMessage.Info>,
+  rule: TailTruncationRule,
+): SessionMessage.Info[] {
+  if (rule.toolMaxAgeMessages <= 0 && rule.toolMaxTokens <= 0 && rule.reasoningMaxTokens <= 0) return [...messages]
+  let displayedAfter = 0
+  const ages = new Map<string, number>()
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (isDisplayed(message)) {
+      ages.set(message.id, displayedAfter)
+      displayedAfter++
+    }
+  }
+  return messages.map((message) => truncateForPrompt(message, rule, ages.get(message.id) ?? 0))
 }
 
 function lastContextUsage(messages: ReadonlyArray<SessionMessage.Info>) {
@@ -2249,6 +2366,7 @@ export function contextBreakdown(
   doc: SessionLcmState.Document,
   keepTokens: number,
   scaffoldTokens = DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
+  rule: TailTruncationRule = TAIL_TRUNCATION_OFF,
 ): SessionLcmState.ContextBreakdown {
   const usage = lastContextUsage(messages)
   // `actual` is the usage of the last answered step: model the exact request that produced it,
@@ -2257,9 +2375,10 @@ export function contextBreakdown(
   const scope = usage === null ? messages : messages.slice(0, usage.index)
   const rendered = renderContext(scope, documentWithin(doc, scope), keepTokens)
   const tailMessages = rendered.block === "" ? scope.filter(isDisplayed) : rendered.messages.slice(1)
+  const sentTail = truncateTailMessages(tailMessages, rule)
   const scaffold = Math.max(0, scaffoldTokens)
   const graph = rendered.block === "" ? 0 : estimateTextTokensModel(rendered.block)
-  const tail = tailMessages.reduce((sum, message) => sum + estimateMessageTokensModel(message), 0)
+  const tail = sentTail.reduce((sum, message) => sum + estimateMessageTokensModel(message), 0)
   const model = scaffold + graph + tail
   const actual = usage === null ? null : usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write
   // Historical `Token.estimate` signal of the currently rendered context; not a drift threshold.
@@ -2267,7 +2386,11 @@ export function contextBreakdown(
   const estimated =
     current.block === ""
       ? 0
-      : Token.estimate([current.block, ...current.messages.slice(1).map(SessionRecentText.messageToText)].join("\n"))
+      : Token.estimate(
+          [current.block, ...truncateTailMessages(current.messages.slice(1), rule).map(SessionRecentText.messageToText)].join(
+            "\n",
+          ),
+        )
   return {
     actual,
     model,

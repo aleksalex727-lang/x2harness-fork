@@ -43,6 +43,7 @@ import { Tool } from "../tool.js"
 import { SessionAffinity } from "./affinity.js"
 import { SessionHookMessage } from "./hook-message.js"
 import { SessionHistory } from "./history.js"
+import { SessionLcm, type TailTruncationRule } from "./lcm.js"
 import { MediaLimit } from "./media-limit.js"
 import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -117,14 +118,20 @@ interface History {
   readonly model: SessionRunnerModel.Resolved
   readonly messages: ReadonlyArray<SessionMessage.Info>
   readonly attachmentPaths?: AttachmentPaths
+  readonly tailRule?: TailTruncationRule
 }
 
 export const replay = (input: History) => {
   const metadataKey = input.model.model.api.metadataKey ?? input.model.model.provider
+  const visible = input.messages.filter((message) => !SessionHistory.isLcmMarker(message))
+  const messages =
+    input.tailRule === undefined || input.tailRule === SessionLcm.TAIL_TRUNCATION_OFF
+      ? visible
+      : SessionLcm.truncateTailMessages(visible, input.tailRule)
   return {
     metadataKey,
     // Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request.
-    messages: input.messages.filter((message) => !SessionHistory.isLcmMarker(message)).flatMap((message) =>
+    messages: messages.flatMap((message) =>
       toLLMMessages([message], input.model.ref, metadataKey, input.attachmentPaths, input.model.credentialID).map(
         (item): SessionHookMessage.RequestMessage =>
           message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
