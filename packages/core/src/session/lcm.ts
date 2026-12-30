@@ -889,10 +889,9 @@ export const layer = Layer.effect(
         }
         const { doc, corrupted } = yield* provideDb(readDocument(sessionID))
         if (corrupted !== undefined) return { messages: [...messages], block: "", rootIds: [] }
-        const reconciled = reconcileHistory(doc, messages)
-        if (reconciled.removed.length > 0 && doc.rev > 0)
-          yield* provideDb(compareAndSetDocument(sessionID, doc.rev, reconciled.doc)).pipe(Effect.ignore)
-        return renderContext(messages, reconciled.removed.length > 0 ? reconciled.doc : doc, keepTokens)
+        // Rendering is read-only: coverage holes fall back to full history without persisting the document.
+        // Authoritative reconciliation happens in compact(), which loads the complete session history.
+        return renderContext(messages, doc, keepTokens)
       })
 
     const compact = (input: CompactInput) =>

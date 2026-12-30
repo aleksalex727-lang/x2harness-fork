@@ -909,13 +909,24 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
       canReplay(e.message),
   )
 
+  const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+  const resolved = lcm ? yield* lcm.resolve(sessionID) : undefined
+  const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
+  const catalog = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
+  const providerNative =
+    model && catalog
+      ? (yield* catalog.get(model.providerID, model.id))?.settings?.compaction?.type === "native"
+      : false
+  const lcmActive = lcm !== undefined && resolved?.ok === true && resolved.engine === "lcm" && !providerNative
+  // LCM covers the full history; `visible` starts at the last non-LCM checkpoint and would hide covered roots.
+  const full =
+    lcmActive && lcm
+      ? (yield* SessionHistory.load(db, sessionID, "full")).filter((m) => m.type !== "compaction")
+      : undefined
   const [rawValues, toolBlobs] = yield* Effect.all(
     [
       loadInstructionBlobs(db, header.initialValues),
-      loadToolBlobMeta(
-        db,
-        visible.map((e) => e.message),
-      ),
+      loadToolBlobMeta(db, full ?? visible.map((e) => e.message)),
     ],
     { concurrency: "unbounded" },
   )
@@ -928,25 +939,27 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     includeText,
     paths,
   )
-  const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
-  const resolved = lcm ? yield* lcm.resolve(sessionID) : undefined
-  const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
-  const catalog = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
-  const providerNative =
-    model && catalog
-      ? (yield* catalog.get(model.providerID, model.id))?.settings?.compaction?.type === "native"
-      : false
   const rendered =
-    lcm && resolved?.ok === true && resolved.engine === "lcm" && !providerNative
+    lcmActive && full && lcm
       ? (yield* lcm.render(
           sessionID,
-          visible.map((e) => stubMsg(e.message)),
+          full.map(stubMsg),
           compaction?.keepTokens() ?? SessionLcm.DEFAULT_KEEP_TOKENS,
         )).messages
       : undefined
+  const seqByID = rendered
+    ? new Map<string, number>(
+        (yield* db
+          .select({ id: SessionMessageTable.id, seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(byS)
+          .all()
+          .pipe(Effect.orDie)).map((row) => [row.id, row.seq] as const),
+      )
+    : undefined
   const items = projectMessages(
     rendered
-      ? rendered.map((message, index) => ({ seq: visible[index]?.seq ?? 0, message }))
+      ? rendered.map((message) => ({ seq: seqByID?.get(message.id) ?? 0, message }))
       : visible,
     model ?? FALLBACK_MODEL,
     toolBlobs,

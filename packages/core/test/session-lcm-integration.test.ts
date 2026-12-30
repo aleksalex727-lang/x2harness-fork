@@ -1113,6 +1113,62 @@ it.effect("fresh session has no LCM state and contextUsage counts rendered conte
   }),
 )
 
+it.effect("BUG-010: context usage does not erase the LCM document across a legacy compaction marker", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_bug010")
+    const session = yield* insertSession(sessionID)
+    const first = textUser(tokenText(40) + " BUG010-OLD-USER")
+    const second = textAssistant(tokenText(40) + " BUG010-OLD-ASSISTANT")
+    const legacy = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "Legacy non-LCM checkpoint BUG010-LEGACY",
+      time: { created: DateTime.makeUnsafe(1) },
+    })
+    const third = textUser(tokenText(40) + " BUG010-TAIL-USER")
+    const fourth = textAssistant(tokenText(10) + " BUG010-TAIL-ASSISTANT")
+    yield* storeMessages(sessionID, [first, second, legacy, third, fourth])
+    const inputID = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({
+          reason: "manual",
+          context: loaded(session, [first, second, third, fourth]),
+          inputID,
+        }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const lcm = yield* SessionLcm.Service
+    const before = yield* lcm.status(sessionID, undefined, 40)
+    expect(before.roots).toHaveLength(1)
+    expect(before.roots[0]!.messageIds).toEqual([first.id, second.id])
+    expect(before.tokensEstimated).toBeGreaterThan(0)
+    const docBefore = (yield* SessionLcm.readDocument(sessionID)).doc
+
+    const usage = yield* SessionContextUsage.get({ sessionID })
+    const raw = yield* SessionContextUsage.raw({ sessionID })
+
+    const docAfter = (yield* SessionLcm.readDocument(sessionID)).doc
+    const after = yield* lcm.status(sessionID, undefined, 40)
+    expect(docAfter).toEqual(docBefore)
+    expect(after.roots).toEqual(before.roots)
+    expect(after.nodes).toEqual(before.nodes)
+    expect(after.tokensEstimated).toBe(before.tokensEstimated)
+    expect(raw.parts.some((p) => p.ref?.messageID === SessionMessage.ID.make("msg_lcm_context"))).toBe(true)
+    expect(raw.parts.some((p) => p.ref?.messageID === first.id)).toBe(false)
+    expect(usage.buckets.some((b) => b.items.some((i) => i.ref?.messageID === SessionMessage.ID.make("msg_lcm_context")))).toBe(true)
+    expect(raw.parts.some((p) => p.ref?.messageID === fourth.id)).toBe(true)
+  }),
+)
+
 it.effect("fork/import copies originals and markers without LCM state, then compact builds nodes", () =>
   Effect.gen(function* () {
     yield* resetFake()

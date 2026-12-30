@@ -289,7 +289,7 @@ describe("SessionLcm store, CAS, control and service", () => {
     }),
   )
 
-  it.effect("render uses stored roots on unchanged history and reconciles on changed history", () =>
+  it.effect("render uses stored roots on unchanged history and stays read-only on changed or shortened history", () =>
     Effect.gen(function* () {
       const sid = sessionID("reconcile")
       const original = messages(6)
@@ -310,6 +310,13 @@ describe("SessionLcm store, CAS, control and service", () => {
       expect(unchanged.messages[0].id).toBe(SessionMessage.ID.make("msg_lcm_context"))
       expect((yield* SessionLcm.readDocument(sid)).doc).toEqual(saved.doc)
 
+      const shortened = original.slice(4)
+      const partial = yield* lcm.render(sid, shortened, 2)
+      expect(partial.rootIds).toEqual([])
+      expect(partial.block).toBe("")
+      expect(partial.messages).toEqual(shortened)
+      expect((yield* SessionLcm.readDocument(sid)).doc).toEqual(saved.doc)
+
       const changed = [
         original[0],
         user(99, "Replaced second message"),
@@ -319,10 +326,7 @@ describe("SessionLcm store, CAS, control and service", () => {
       expect(reconciled.rootIds).toEqual([])
       expect(reconciled.block).toBe("")
       expect(reconciled.messages).toEqual(changed)
-      const reread = yield* SessionLcm.readDocument(sid)
-      expect(reread.doc.roots).toEqual([])
-      expect(Object.keys(reread.doc.nodes)).toEqual([])
-      expect(reread.doc.rev).toBe(saved.doc.rev + 1)
+      expect((yield* SessionLcm.readDocument(sid)).doc).toEqual(saved.doc)
     }),
   )
 
