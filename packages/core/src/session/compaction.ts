@@ -350,8 +350,6 @@ export const layer = Layer.effect(
             option: resolved.option,
           })
         } else if (resolved.engine === "lcm") {
-          yield* lcm.beginCompaction(context.session.id)
-          lcmRunning.add(context.session.id)
           return yield* compactWithLcm(trigger, settings, lcm)
         }
       }
@@ -425,6 +423,8 @@ export const layer = Layer.effect(
         !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
       )
         return { status: "skipped" }
+      const previous = yield* lcm.beginCompaction(sessionID)
+      lcmRunning.add(sessionID)
       const model = yield* selectModel(context, settings.buffer, false)
       const usage: SessionUsage.Recorded[] = []
       const summarize = makeSummaryCall(model.context, usage)
@@ -444,6 +444,7 @@ export const layer = Layer.effect(
           ? SessionModelRequest.outputLimit(model.context.model.limit)
           : undefined,
       })
+      if (result.status === "skipped") yield* lcm.restoreCompactionMetrics(sessionID, previous)
       const reason = trigger.reason === "manual" ? "manual" : "auto"
       const spentUsage = usage.length === 0 ? undefined : usage.reduce((a, b) => SessionUsage.add(a, b))
       const metadata = {

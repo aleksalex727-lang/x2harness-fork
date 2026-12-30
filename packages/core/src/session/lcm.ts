@@ -630,8 +630,12 @@ export type ExpandOutput = typeof ExpandOutput.Type
 
 export interface Interface extends State.Transformable<Editor> {
   readonly resolve: (sessionID?: Session.ID) => Effect.Effect<ResolvedConfig>
-  /** Binds the budget snapshot to a new compaction attempt before any summary call. */
-  readonly beginCompaction: (sessionID: Session.ID) => Effect.Effect<void>
+  /** Binds the budget snapshot to a new compaction attempt before any summary call; returns the previous snapshot. */
+  readonly beginCompaction: (sessionID: Session.ID) => Effect.Effect<CompactionBudgetSnapshot | undefined>
+  readonly restoreCompactionMetrics: (
+    sessionID: Session.ID,
+    snapshot: CompactionBudgetSnapshot | undefined,
+  ) => Effect.Effect<void>
   readonly lastCompactionMetrics: (sessionID: Session.ID) => Effect.Effect<CompactionBudgetSnapshot | undefined>
   readonly status: (sessionID: Session.ID, messages?: ReadonlyArray<SessionMessage.Info>, keepTokens?: number) => Effect.Effect<SessionLcmState.Status>
   readonly reset: (sessionID: Session.ID) => Effect.Effect<void>
@@ -1470,7 +1474,16 @@ export const layer = Layer.effect(
       resolve,
       // Provisional interrupted reason: record() replaces it with the real outcome; an early interrupt keeps it.
       beginCompaction: (sessionID) =>
-        Effect.sync(() => lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })),
+        Effect.sync(() => {
+          const previous = lastCompaction.get(sessionID)
+          lastCompaction.set(sessionID, { billedTokensSpent: 0, attempts: 0, reason: "interrupted" })
+          return previous
+        }),
+      restoreCompactionMetrics: (sessionID, snapshot) =>
+        Effect.sync(() => {
+          if (snapshot === undefined) lastCompaction.delete(sessionID)
+          else lastCompaction.set(sessionID, snapshot)
+        }),
       lastCompactionMetrics: (sessionID) => Effect.sync(() => lastCompaction.get(sessionID)),
       status,
       reset,

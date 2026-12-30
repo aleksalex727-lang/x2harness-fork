@@ -2425,6 +2425,69 @@ it.live(
     }),
 )
 
+it.effect(
+  "Important 2c: SessionCompaction skip after a real compaction preserves its metrics without interrupted",
+  () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 175_000 })
+      const sessionID = Session.ID.make("ses_lcm_skip_after_real")
+      const session = yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + " preserve-1"),
+        textAssistant(tokenText(40) + " preserve-2"),
+        textUser(tokenText(40) + " preserve-3"),
+      ]
+      yield* storeMessages(sessionID, messages)
+      summaryUsage = () => ({
+        inputTokens: 800,
+        outputTokens: 100,
+        nonCachedInputTokens: 800,
+        cacheReadInputTokens: 100,
+        cacheWriteInputTokens: 50,
+        reasoningTokens: 0,
+      })
+      const inputID = SessionMessage.ID.create()
+      yield* Bus.Service.use((bus) =>
+        bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+      )
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+        ),
+      ).toEqual({ status: "completed" })
+      const lcm = yield* SessionLcm.Service
+      const before = yield* lcm.status(sessionID, messages, 40)
+      expect(before.metrics).toMatchObject({ billedTokensSpent: 1050, attempts: 1 })
+      expect(before.metrics.reason).toBeUndefined()
+
+      // Degraded choice parked this session in manual mode: an automatic compaction is skipped.
+      yield* SessionLcm.writeControl(sessionID, { version: 1, mode: "manual", maxNodeId: 1 })
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({
+            reason: "auto",
+            context: loaded(session, messages),
+            estimate: { measured: 200_000, estimated: 200_000 },
+          }),
+        ),
+      ).toEqual({ status: "skipped" })
+      const after = yield* lcm.status(sessionID, messages, 40)
+      expect(after.metrics).toMatchObject({ billedTokensSpent: 1050, attempts: 1 })
+      expect(after.metrics.reason).toBeUndefined()
+
+      // An automatic compaction below the threshold is skipped before the attempt starts.
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({ reason: "auto", context: loaded(session, messages) }),
+        ),
+      ).toEqual({ status: "skipped" })
+      const afterBelow = yield* lcm.status(sessionID, messages, 40)
+      expect(afterBelow.metrics).toMatchObject({ billedTokensSpent: 1050, attempts: 1 })
+      expect(afterBelow.metrics.reason).toBeUndefined()
+    }),
+)
+
 it.effect("Minor 1: missing model limit reserves the transport fallback 32000 instead of summaryTokens", () =>
   Effect.gen(function* () {
     yield* resetFake()
