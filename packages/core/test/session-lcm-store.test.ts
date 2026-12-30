@@ -494,4 +494,44 @@ describe("SessionLcm store, CAS, control and service", () => {
       expect(yield* lcm.resolve(sid)).toMatchObject({ ok: true, engine: "lcm", manualOnly: true })
     }),
   )
+
+  it.effect("P2.1: legacy document without failure field decodes without migration", () =>
+    Effect.gen(function* () {
+      const sid = sessionID("legacy-failure")
+      const legacy = {
+        version: 1,
+        rev: 1,
+        nextId: 2,
+        roots: ["s1"],
+        nodes: {
+          s1: {
+            kind: "leaf",
+            messageIds: [messageID(1)],
+            childIds: [],
+            summary: "Legacy degraded summary",
+            tokens: 3,
+            level: 3,
+            degraded: true,
+            createdAt: 1_700_000_000_000,
+          },
+        },
+      }
+      yield* putRaw(SessionLcm.lcmDocumentKey(sid), JSON.stringify(legacy))
+      const read = yield* SessionLcm.readDocument(sid)
+      expect(read.corrupted).toBeUndefined()
+      expect(read.doc.nodes["s1"]!.failure).toBeUndefined()
+      expect(SessionLcm.validateDocument(read.doc).ok).toBe(true)
+      const lcm = yield* SessionLcm.Service
+      const status = yield* lcm.status(sid, messages(1), 2)
+      expect(status.nodes[0]!.failure).toBeUndefined()
+      expect(status.metrics.failureReasons).toEqual({
+        timeout: 0,
+        empty: 0,
+        invalid: 0,
+        template: 0,
+        "model-error": 0,
+        "budget-time": 0,
+      })
+    }),
+  )
 })

@@ -317,6 +317,7 @@ export type CompactResult = {
   readonly degradedStop?: boolean
   readonly mode?: Mode
   readonly prefixRewrittenAtCompaction?: boolean
+  readonly failureReasons?: SessionLcmState.FailureReasons
 }
 
 export type PrecomputeInput = {
@@ -405,7 +406,31 @@ export type ShadowOutcome = {
   readonly reason?: "no-messages" | "budget"
 }
 
-export type SummaryAttempt = { readonly summary: string; readonly level: 1 | 2 | 3; readonly degraded: boolean }
+export type SummaryAttempt = {
+  readonly summary: string
+  readonly level: 1 | 2 | 3
+  readonly degraded: boolean
+  readonly failure?: SessionLcmState.NodeFailure
+}
+
+export type FailureCounts = { -readonly [K in SessionLcmState.FailureReason]: number }
+
+export const emptyFailureReasons = (): FailureCounts => ({
+  timeout: 0,
+  empty: 0,
+  invalid: 0,
+  template: 0,
+  "model-error": 0,
+  "budget-time": 0,
+})
+
+export const countFailureReasons = (
+  nodes: Iterable<{ readonly failure?: SessionLcmState.NodeFailure }>,
+): FailureCounts => {
+  const reasons = emptyFailureReasons()
+  for (const node of nodes) if (node.failure !== undefined) reasons[node.failure.reason]++
+  return reasons
+}
 
 /** Shared leaf construction for native LCM and shadow, so both paths measure the same algorithm. */
 export const buildLeaves = (
@@ -430,6 +455,17 @@ export const buildLeaves = (
           parts.map((part) => part.summary).join("\n"),
           Math.max(1, config.summaryTokens) * 4,
         )
+        const failures = parts.flatMap((part) => (part.failure ? [part.failure] : []))
+        const failure: SessionLcmState.NodeFailure | undefined =
+          failures.length === 0
+            ? undefined
+            : {
+                reason: failures[0]!.reason,
+                chunkMessages: chunk.messageIds.length,
+                chunkChars: chunk.text.length,
+                durationMs: failures.reduce((sum, item) => sum + item.durationMs, 0),
+                tokens: failures.reduce((sum, item) => sum + item.tokens, 0),
+              }
         return {
           messageIds: chunk.messageIds,
           summary: text,
@@ -437,6 +473,7 @@ export const buildLeaves = (
           level,
           degraded: parts.some((part) => part.degraded) || level === 3,
           ...(model ? { model } : {}),
+          ...(failure ? { failure } : {}),
         } satisfies LeafNodeInput
       }
       const originals = chunk.messageIds.flatMap((id) => {
@@ -451,6 +488,7 @@ export const buildLeaves = (
         level: result.level,
         degraded: result.degraded,
         ...(model ? { model } : {}),
+        ...(result.failure ? { failure: result.failure } : {}),
       } satisfies LeafNodeInput
     }),
     { concurrency: Math.max(1, config.summaryConcurrency ?? DEFAULT_SETTINGS.summaryConcurrency) },
@@ -478,20 +516,38 @@ export const makeSummarizer = (
           orElse: (): Effect.Effect<SummaryOutcome> => Effect.succeed({ ok: false, reason: "timeout" }),
         }),
       )
-      return outcome.ok ? validateSummary(level, outcome.text, config.summaryTokens) : outcome
+      const tokens = outcome.usage === undefined ? 0 : billedSummaryTokens(outcome.usage)
+      const checked = outcome.ok ? validateSummary(level, outcome.text, config.summaryTokens) : outcome
+      if (checked.ok) return { outcome: checked, tokens } as const
+      const expired = deadline !== undefined && (yield* Clock.currentTimeMillis) >= deadline.endsAt
+      const reason: SessionLcmState.FailureReason =
+        checked.reason === "error"
+          ? "model-error"
+          : checked.reason === "timeout" && expired
+            ? "budget-time"
+            : checked.reason
+      return {
+        outcome: {
+          ok: false as const,
+          reason,
+          ...("retryable" in checked && checked.retryable === true ? { retryable: true as const } : {}),
+        },
+        tokens,
+      }
     })
 
   const attempt = (level: 1 | 2, messageIds: string[], text: string) =>
     Effect.gen(function* () {
       for (let retry = 0; ; retry++) {
-        const outcome: SummaryOutcome = yield* once(level, messageIds, text)
-        if (outcome.ok || outcome.retryable !== true || retry >= MAX_SUMMARY_RETRIES) return outcome
+        const step = yield* once(level, messageIds, text)
+        if (step.outcome.ok || step.outcome.retryable !== true || retry >= MAX_SUMMARY_RETRIES)
+          return { ...step, budgetTime: false as const }
         const remaining = deadline
           ? deadline.endsAt - (yield* Clock.currentTimeMillis)
           : Number.POSITIVE_INFINITY
         const delay = Math.min(SUMMARY_RETRY_BASE_MS * 2 ** retry, SUMMARY_RETRY_MAX_MS)
         // Backoff never sleeps past the shared deadline and never launches a retry after it.
-        if (remaining <= delay) return outcome
+        if (remaining <= delay) return { ...step, budgetTime: deadline !== undefined }
         yield* Effect.sleep(Duration.millis(delay))
       }
     })
@@ -502,15 +558,30 @@ export const makeSummarizer = (
     originals: ReadonlyArray<SessionMessage.Info>,
   ): Effect.Effect<SummaryAttempt, BudgetExceeded> =>
     Effect.gen(function* () {
+      const startedAt = yield* Clock.currentTimeMillis
+      let tokens = 0
+      let reason: SessionLcmState.FailureReason = "model-error"
+      let budgetTime = false
       for (const level of [1, 2] as const) {
         const checked = yield* attempt(level, messageIds, text)
-        if (checked.ok) return { summary: checked.text, level, degraded: false }
+        tokens += checked.tokens
+        if (checked.outcome.ok) return { summary: checked.outcome.text, level, degraded: false }
+        reason = checked.outcome.reason
+        budgetTime = checked.budgetTime
       }
+      const durationMs = Math.max(0, (yield* Clock.currentTimeMillis) - startedAt)
       // L3 is deterministic and makes no LLM calls: originals are the only input.
       return {
         summary: deterministicSummary(originals, config.summaryTokens),
         level: 3,
         degraded: true,
+        failure: {
+          reason: budgetTime ? "budget-time" : reason,
+          chunkMessages: messageIds.length,
+          chunkChars: text.length,
+          durationMs,
+          tokens,
+        },
       }
     })
 }
@@ -733,6 +804,7 @@ export type LeafNodeInput = {
   readonly level: number
   readonly degraded: boolean
   readonly model?: SessionLcmState.ModelRef
+  readonly failure?: SessionLcmState.NodeFailure
 }
 
 export const lcmDocumentKey = (sessionID: Session.ID): string => `session:lcm:${sessionID}`
@@ -1010,6 +1082,7 @@ export function applyLeafNodes(
       level: input.level,
       degraded: input.degraded,
       ...(input.model ? { model: input.model } : {}),
+      ...(input.failure ? { failure: input.failure } : {}),
       createdAt,
     })
     rootIds.push(id)
@@ -1091,7 +1164,11 @@ export const layer = Layer.effect(
         )
       })
 
-    const publishDegradedChoice = (sessionID: Session.ID, decision: ReturnType<typeof degradedDecision>) =>
+    const publishDegradedChoice = (
+      sessionID: Session.ID,
+      decision: ReturnType<typeof degradedDecision>,
+      failureReasons: SessionLcmState.FailureReasons,
+    ) =>
       Effect.gen(function* () {
         const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
         if (!bus) return
@@ -1109,10 +1186,12 @@ export const layer = Layer.effect(
                   degraded: true,
                   degradedCount: decision.degradedCount,
                   windowSize: decision.windowSize,
+                  failureReasons,
                 },
                 degraded: true,
                 degradedCount: decision.degradedCount,
                 windowSize: decision.windowSize,
+                failureReasons,
               },
             },
           )
@@ -1221,6 +1300,7 @@ export const layer = Layer.effect(
                 tokensBecame,
                 billedTokensSpent: spent.billedTokensSpent,
                 attempts: spent.attempts,
+                failureReasons: countFailureReasons(Object.values(nodesIn)),
                 digest: `LCM: ${result.messageIds?.length ?? 0} сообщений → ${roots} сводок, ${tokensWas} → ${tokensBecame} токена (${roots} roots)`,
               }
             }
@@ -1339,7 +1419,7 @@ export const layer = Layer.effect(
 
             // Interactive stop: park automatic LCM until the user chooses, without blocking the compaction request.
             yield* provideDb(writeControl(sessionID, { ...controlAfter, mode: "manual" }))
-            yield* publishDegradedChoice(sessionID, decision)
+            yield* publishDegradedChoice(sessionID, decision, countFailureReasons(Object.values(saved.doc.nodes)))
             const forms = Option.getOrUndefined(yield* Effect.serviceOption(Form.Service))
             const form = forms
               ? yield* forms
@@ -1572,6 +1652,7 @@ export const layer = Layer.effect(
             stop: decision.stop || throttled || corrupted !== undefined,
           },
           metrics: {
+            failureReasons: countFailureReasons(Object.values(doc.nodes)),
             compactions: Object.values(doc.nodes).filter((node) => node.kind === "condensed").length,
             degradedCount: decision.degradedCount,
             expandCalls: expandMetrics.get(sessionID)?.calls ?? 0,
@@ -1868,6 +1949,11 @@ export function validateDocument(
     if (new Set(current.childIds).size !== current.childIds.length) errors.push(`${id}: duplicate childIds`)
     for (const child of current.childIds) {
       if (!(child in doc.nodes)) errors.push(`${id}: missing child ${child}`)
+    }
+    if (current.failure !== undefined) {
+      if (!current.degraded || current.level !== 3) errors.push(`${id}: failure on non-degraded L3 node`)
+      if (!SessionLcmState.FailureReason.literals.includes(current.failure.reason))
+        errors.push(`${id}: invalid failure reason`)
     }
     if (current.kind === "leaf") {
       if (current.childIds.length !== 0) errors.push(`${id}: leaf has childIds`)
@@ -2272,6 +2358,7 @@ export function condenseRoots(
             tokens: Token.estimate(summary),
             level: meta.level,
             degraded: meta.degraded || attempt.degraded,
+            ...(meta.level === 3 && meta.degraded && attempt.failure ? { failure: attempt.failure } : {}),
             createdAt: Date.now(),
           },
         },

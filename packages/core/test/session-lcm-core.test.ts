@@ -7,7 +7,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { SessionLcmState } from "@opencode/schema/session-lcm"
 import { Token } from "@opencode/core/util/token"
-import { DateTime, Effect } from "effect"
+import { DateTime, Duration, Effect, Schema } from "effect"
 
 const created = DateTime.makeUnsafe(1_700_000_000_000)
 const model = { providerID: Provider.ID.make("test-provider"), id: Model.ID.make("test-model") }
@@ -966,6 +966,212 @@ describe("SessionLcm context model and breakdown", () => {
       for (const pending of inFlight) budget.settle(pending.reserve, pending.usage)
       const final = budget.snapshot()
       expect(final.attempts).toBe(launched)
+    }
+  })
+})
+
+describe("SessionLcm L3 failure telemetry", () => {
+  const usage: SessionLcm.SummaryUsage = { input: 7, cacheRead: 1, cacheWrite: 2, output: 3, reasoning: 4 }
+  const config = { summaryTokens: 120, summarizeTimeoutMs: 15 }
+  const failureReasons = SessionLcmState.FailureReason.literals
+
+  const summarizeUnitFor = (
+    reason: SessionLcmState.FailureReason,
+    deadline?: SessionLcm.CompactionDeadline,
+  ): SessionLcm.SummaryCall => {
+    if (reason === "timeout" || reason === "budget-time")
+      return () =>
+        Effect.sleep(Duration.millis(60)).pipe(Effect.as<SessionLcm.SummaryOutcome>({ ok: true, text: "SECRET-SLOW" }))
+    if (reason === "empty") return () => Effect.succeed({ ok: false, reason: "empty", usage })
+    if (reason === "model-error") return () => Effect.succeed({ ok: false, reason: "error", usage })
+    if (reason === "invalid") return () => Effect.succeed({ ok: true, text: "!!! ??? ---", usage })
+    return () => Effect.succeed({ ok: true, text: "Valid summary" })
+  }
+
+  test("maps timeout, empty, invalid, model-error and budget-time to closed-set failure metadata without text", async () => {
+    const chunk: SessionLcm.Chunk = {
+      messageIds: [messageID(1), messageID(2)],
+      text: "SECRET-CONTENT-ALPHA\n\nSECRET-CONTENT-BETA",
+      range: `${messageID(1)}..${messageID(2)}`,
+      longMessage: false,
+    }
+    const originals = [user(1, "SECRET-CONTENT-ALPHA"), user(2, "SECRET-CONTENT-BETA")]
+    const messageById = new Map<string, SessionMessage.Info>(originals.map((message) => [message.id, message]))
+    for (const reason of ["timeout", "empty", "invalid", "model-error", "budget-time"] as const) {
+      const deadline: SessionLcm.CompactionDeadline | undefined =
+        reason === "budget-time" ? { endsAt: 0 } : undefined
+      const unit = SessionLcm.makeSummarizer(summarizeUnitFor(reason, deadline), config, deadline)
+      const leaves = await Effect.runPromise(SessionLcm.buildLeaves([chunk], messageById, unit, config))
+      expect(leaves).toHaveLength(1)
+      const leaf = leaves[0]!
+      expect(leaf.level).toBe(3)
+      expect(leaf.degraded).toBe(true)
+      expect(leaf.failure).toBeDefined()
+      expect(leaf.failure!.reason).toBe(reason)
+      expect(leaf.failure!.chunkMessages).toBe(2)
+      expect(leaf.failure!.chunkChars).toBe(chunk.text.length)
+      expect(Number.isInteger(leaf.failure!.durationMs)).toBe(true)
+      expect(leaf.failure!.durationMs).toBeGreaterThanOrEqual(0)
+      expect(leaf.failure!.tokens).toBe(reason === "timeout" || reason === "budget-time" ? 0 : 34)
+      const serialized = JSON.stringify(leaf.failure)
+      expect(serialized).not.toContain("SECRET")
+      expect(failureReasons).toContain(leaf.failure!.reason)
+    }
+  })
+
+  test("successful L1/L2 leaves carry no failure field and legacy documents decode without migration", async () => {
+    const chunk: SessionLcm.Chunk = {
+      messageIds: [messageID(1)],
+      text: "SECRET-OK-CONTENT",
+      range: `${messageID(1)}..${messageID(1)}`,
+      longMessage: false,
+    }
+    const originals = [user(1, "SECRET-OK-CONTENT")]
+    const messageById = new Map<string, SessionMessage.Info>(originals.map((message) => [message.id, message]))
+    const unit = SessionLcm.makeSummarizer(() => Effect.succeed({ ok: true, text: "Valid summary", usage }), config)
+    const leaves = await Effect.runPromise(SessionLcm.buildLeaves([chunk], messageById, unit, config))
+    expect(leaves[0]!.level).toBe(1)
+    expect(leaves[0]!.degraded).toBe(false)
+    expect(leaves[0]!.failure).toBeUndefined()
+
+    const legacy = {
+      version: 1,
+      rev: 1,
+      nextId: 2,
+      roots: ["s1"],
+      nodes: {
+        s1: {
+          kind: "leaf",
+          messageIds: [messageID(1)],
+          childIds: [],
+          summary: "Legacy summary",
+          tokens: 3,
+          level: 3,
+          degraded: true,
+          createdAt: 1_700_000_000_000,
+        },
+      },
+    }
+    const decoded = Schema.decodeUnknownSync(SessionLcmState.Document)(legacy)
+    expect(decoded.nodes["s1"]!.failure).toBeUndefined()
+    expect(SessionLcm.validateDocument(decoded).ok).toBe(true)
+
+    const failure: SessionLcmState.NodeFailure = {
+      reason: "model-error",
+      chunkMessages: 1,
+      chunkChars: 17,
+      durationMs: 5,
+      tokens: 17,
+    }
+    const applied = SessionLcm.applyLeafNodes(
+      decoded,
+      [
+        {
+          messageIds: [messageID(2)],
+          summary: "L3 summary",
+          tokens: 3,
+          level: 3,
+          degraded: true,
+          failure,
+        },
+      ],
+      SessionLcm.emptyControl(),
+    )
+    expect(applied.doc.nodes["s2"]!.failure).toEqual(failure)
+    expect(SessionLcm.validateDocument(applied.doc).ok).toBe(true)
+    expect(Schema.encodeSync(SessionLcmState.Document)(applied.doc).nodes["s1"]).not.toHaveProperty("failure")
+  })
+
+  test("condenseRoots records closed-set failure metadata on degraded level-3 condensed nodes", async () => {
+    const unit = SessionLcm.makeSummarizer(
+      () => Effect.succeed({ ok: false, reason: "empty", usage }),
+      config,
+    )
+    const messages = [
+      user(1, "SECRET-ONE"),
+      user(2, "SECRET-TWO"),
+      user(3, "SECRET-THREE"),
+      user(4, "SECRET-FOUR"),
+      user(5, "SECRET-FIVE"),
+      user(6, "SECRET-SIX"),
+    ]
+    const applied = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [
+        { messageIds: [messageID(1), messageID(2)], summary: "First", tokens: 2, level: 2, degraded: false },
+        { messageIds: [messageID(3), messageID(4)], summary: "Second", tokens: 2, level: 2, degraded: false },
+        { messageIds: [messageID(5), messageID(6)], summary: "Third", tokens: 2, level: 1, degraded: false },
+      ],
+      SessionLcm.emptyControl(),
+    )
+    const result = await Effect.runPromise(
+      SessionLcm.condenseRoots(applied.doc, applied.control, unit, {
+        condenseFanIn: 2,
+        summaryTokens: 120,
+        summarizeTimeoutMs: 15,
+      }),
+    )
+    const condensed = result.doc.nodes[result.doc.roots[0]!]!
+    expect(condensed.level).toBe(3)
+    expect(condensed.degraded).toBe(true)
+    expect(condensed.failure).toBeDefined()
+    expect(condensed.failure!.reason).toBe("empty")
+    expect(condensed.failure!.chunkMessages).toBe(4)
+    expect(condensed.failure!.chunkChars).toBe("First\nSecond".length)
+    expect(condensed.failure!.tokens).toBe(34)
+    expect(JSON.stringify(condensed.failure)).not.toContain("SECRET")
+    expect(SessionLcm.validateDocument(result.doc, new Set(messages.map((message) => message.id))).ok).toBe(true)
+  })
+
+  test("countFailureReasons aggregates the closed dictionary and rejects unknown reasons", async () => {
+    const failure: SessionLcmState.NodeFailure = {
+      reason: "empty",
+      chunkMessages: 1,
+      chunkChars: 4,
+      durationMs: 1,
+      tokens: 0,
+    }
+    const reasons = SessionLcm.countFailureReasons([{ failure }, { failure: { ...failure, reason: "model-error" } }])
+    expect(reasons).toEqual({
+      timeout: 0,
+      empty: 1,
+      invalid: 0,
+      template: 0,
+      "model-error": 1,
+      "budget-time": 0,
+    })
+    expect(
+      Schema.decodeUnknownSync(SessionLcmState.Status.fields.metrics.fields.failureReasons)({
+        ...reasons,
+        "unknown-reason": 1,
+      }),
+    ).toEqual(reasons)
+    expect(
+      Schema.decodeUnknownOption(SessionLcmState.NodeFailure)({
+        ...failure,
+        reason: "not-a-reason",
+      })._tag,
+    ).toBe("None")
+  })
+
+  test("property: countFailureReasons sums only closed-set keys and carries no text", () => {
+    const rand = mulberry32(20261230)
+    const keys = [...failureReasons]
+    for (let iteration = 0; iteration < 100; iteration++) {
+      const nodes = Array.from({ length: 1 + Math.floor(rand() * 20) }, () => ({
+        failure: {
+          reason: keys[Math.floor(rand() * keys.length)]!,
+          chunkMessages: 2,
+          chunkChars: 100,
+          durationMs: 5,
+          tokens: 17,
+        } satisfies SessionLcmState.NodeFailure,
+      }))
+      const counts = SessionLcm.countFailureReasons(nodes)
+      expect(Object.keys(counts).sort()).toEqual([...keys].sort())
+      expect(Object.values(counts).reduce((sum, value) => sum + value, 0)).toBe(nodes.length)
+      for (const key of keys) expect(counts[key]).toBe(nodes.filter((node) => node.failure.reason === key).length)
+      expect(JSON.stringify(counts)).not.toContain("SECRET")
     }
   })
 })

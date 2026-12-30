@@ -48,7 +48,7 @@ import { Token } from "@opencode/core/util/token"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { asc, eq } from "drizzle-orm"
-import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { Cause, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
 import { testEffect } from "./lib/effect"
 import { languageModel } from "../../ai/test/lib/model"
 
@@ -3097,6 +3097,129 @@ it.live("P1.2: transport AIError 401 is not retried (one attempt per level, no b
       billedTokensSpent: billed,
       attempts: 2,
     })
+  }),
+  { timeout: 10_000 },
+)
+
+it.effect("P2.1: L3 failure telemetry in status, nodes and compaction events carries counters but no content", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 500_000 })
+    const sessionID = Session.ID.make("ses_lcm_failure_telemetry")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " SECRET-CONTENT-USER"),
+      textAssistant(tokenText(40) + " SECRET-CONTENT-ASSISTANT"),
+      textUser(tokenText(40) + " SECRET-CONTENT-TAIL"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    summaryFailure = () =>
+      new AIError({ reason: new AIError.Provider({ message: "provider down", problem: "unknown" }) })
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.roots).toHaveLength(1)
+    expect(status.roots[0]!.level).toBe(3)
+    expect(status.roots[0]!.failure).toBeDefined()
+    expect(status.nodes[0]!.failure).toEqual(status.roots[0]!.failure)
+    const failure = status.roots[0]!.failure!
+    expect(failure.reason).toBe("model-error")
+    expect(failure.chunkMessages).toBe(2)
+    expect(failure.chunkChars).toBeGreaterThan(0)
+    expect(failure.durationMs).toBeGreaterThanOrEqual(0)
+    expect(failure.tokens).toBe(0)
+    const expectedCounters = {
+      timeout: 0,
+      empty: 0,
+      invalid: 0,
+      template: 0,
+      "model-error": 1,
+      "budget-time": 0,
+    }
+    expect(status.metrics.failureReasons).toEqual(expectedCounters)
+    const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({
+      failureReasons: expectedCounters,
+      lcm: { degraded: true, degradedCount: 1, failureReasons: expectedCounters },
+    })
+    const durable = lcmEvents(yield* durableEvents(sessionID)).find((event) => event.type === ENDED_TYPE)!
+    expect(durable.data.text).toBe(ended.data.text)
+    for (const serialized of [
+      JSON.stringify(status.roots[0]!.failure),
+      JSON.stringify(status.metrics.failureReasons),
+      JSON.stringify(ended.metadata),
+      JSON.stringify(durable.data),
+    ]) {
+      expect(serialized).not.toContain("SECRET-CONTENT")
+    }
+  }),
+  { timeout: 10_000 },
+)
+
+it.live("P2.1: empty, invalid and call timeout yield distinct closed-set reasons end-to-end", () =>
+  Effect.gen(function* () {
+    const slow = (): SessionLcm.SummaryCall => () =>
+      Effect.sleep(Duration.millis(90)).pipe(Effect.as<SessionLcm.SummaryOutcome>({ ok: true, text: "SECRET-SLOW" }))
+    const scenarios = [
+      {
+        name: "empty",
+        reason: "empty",
+        settings: {},
+        summarize: (): SessionLcm.SummaryCall => () => Effect.succeed({ ok: false, reason: "empty" }),
+      },
+      {
+        name: "invalid",
+        reason: "invalid",
+        settings: {},
+        summarize: (): SessionLcm.SummaryCall => () => Effect.succeed({ ok: true, text: "!!! ??? ---" }),
+      },
+      {
+        name: "timeout",
+        reason: "timeout",
+        settings: { summarizeTimeoutMs: 5 },
+        summarize: slow,
+      },
+    ] as const
+    for (const scenario of scenarios) {
+      yield* resetFake()
+      const lcm = yield* configureLcm({
+        chunkTokens: 130,
+        summaryTokens: 120,
+        maxBilledTokens: 500_000,
+        ...scenario.settings,
+      })
+      const sessionID = Session.ID.make(`ses_lcm_failure_${scenario.name}`)
+      yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + ` SECRET-${scenario.name}-ONE`),
+        textAssistant(tokenText(40) + ` SECRET-${scenario.name}-TWO`),
+        textUser(tokenText(40) + " SECRET-TAIL"),
+      ]
+      yield* storeMessages(sessionID, messages)
+      const result = yield* lcm.compact({
+        sessionID,
+        reason: "manual",
+        keepTokens: 40,
+        summarize: scenario.summarize(),
+      })
+      expect(result.status, `${scenario.name}: ${result.reason}`).toBe("completed")
+      const expected = SessionLcm.emptyFailureReasons()
+      expected[scenario.reason] = 1
+      expect(result.failureReasons).toEqual(expected)
+      const status = yield* lcm.status(sessionID, messages, 40)
+      expect(status.roots).toHaveLength(1)
+      expect(status.roots[0]!.failure?.reason).toBe(scenario.reason)
+      expect(status.metrics.failureReasons).toMatchObject({ [scenario.reason]: 1 })
+      expect(JSON.stringify(status.roots[0]!.failure)).not.toContain(`SECRET-${scenario.name}`)
+      expect(JSON.stringify(status.metrics.failureReasons)).not.toContain(`SECRET-${scenario.name}`)
+    }
   }),
   { timeout: 10_000 },
 )

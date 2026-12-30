@@ -37,6 +37,31 @@ export interface ModelRef extends Schema.Schema.Type<typeof ModelRef> {}
 export const Level = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
 export const Version = Schema.Literal(1)
 
+export const FailureReason = Schema.Literals([
+  "timeout",
+  "empty",
+  "invalid",
+  "template",
+  "model-error",
+  "budget-time",
+]).annotate({ identifier: "SessionLcmState.FailureReason" })
+export type FailureReason = typeof FailureReason.Type
+
+/** Numeric/closed-set metadata for a degraded L3 summary; never carries message text. */
+export const NodeFailure = Schema.Struct({
+  reason: FailureReason,
+  chunkMessages: NonNegativeInt,
+  chunkChars: NonNegativeInt,
+  durationMs: NonNegativeInt,
+  tokens: NonNegativeInt,
+}).annotate({ identifier: "SessionLcmState.NodeFailure" })
+export interface NodeFailure extends Schema.Schema.Type<typeof NodeFailure> {}
+
+export const FailureReasons = Schema.Record(FailureReason, NonNegativeInt).annotate({
+  identifier: "SessionLcmState.FailureReasons",
+})
+export type FailureReasons = typeof FailureReasons.Type
+
 export const Node = Schema.Struct({
   kind: NodeKind,
   messageIds: Schema.Array(Schema.String),
@@ -46,6 +71,7 @@ export const Node = Schema.Struct({
   level: Level,
   degraded: Schema.Boolean,
   model: ModelRef.pipe(optional),
+  failure: NodeFailure.pipe(optional),
   createdAt: NonNegativeInt,
 }).annotate({ identifier: "SessionLcmState.Node" })
 export interface Node extends Schema.Schema.Type<typeof Node> {}
@@ -126,6 +152,9 @@ export const Status = Schema.Struct({
     }),
     reason: Schema.Literals(["budget-exceeded", "interrupted", "timeout"]).pipe(optional).annotate({
       description: "Why the last LCM compaction stopped, when it stopped before completing.",
+    }),
+    failureReasons: FailureReasons.pipe(optional).annotate({
+      description: "Counts of closed-set L3 failure reasons across nodes, without message content.",
     }),
   }),
 }).annotate({ identifier: "SessionLcmState.Status" })

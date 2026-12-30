@@ -67,6 +67,7 @@ const lcmDetails = (
     | "billedTokensSpent"
     | "attempts"
     | "reason"
+    | "failureReasons"
   >,
 ) => ({
   nodes: result.nodes ?? [],
@@ -78,6 +79,7 @@ const lcmDetails = (
   tokensBecame: result.tokensBecame ?? 0,
   billedTokens: result.billedTokensSpent ?? 0,
   attempts: result.attempts ?? 0,
+  ...(result.failureReasons !== undefined ? { failureReasons: result.failureReasons } : {}),
   ...(result.prefixRewrittenAtCompaction !== undefined
     ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
     : {}),
@@ -465,6 +467,7 @@ export const layer = Layer.effect(
         ...(result.degradedCount !== undefined ? { degradedCount: result.degradedCount } : {}),
         ...(result.tokensWas !== undefined ? { tokensWas: result.tokensWas } : {}),
         ...(result.tokensBecame !== undefined ? { tokensBecame: result.tokensBecame } : {}),
+        ...(result.failureReasons !== undefined ? { failureReasons: result.failureReasons } : {}),
         ...(result.degradedStop !== undefined ? { degradedStop: result.degradedStop } : {}),
         ...(result.mode !== undefined ? { mode: result.mode } : {}),
         ...(result.prefixRewrittenAtCompaction !== undefined
