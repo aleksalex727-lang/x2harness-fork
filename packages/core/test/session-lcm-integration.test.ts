@@ -1535,11 +1535,19 @@ it.effect("context breakdown reports model, scaffold, graph, tail and actual usa
           time: { created: 0 },
         },
       ],
+      time: { created: 0, completed: 1 },
+    })
+    const answered = Schema.decodeUnknownSync(SessionMessage.Assistant)({
+      id: SessionMessage.ID.create(),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model: { id: "lcm-summary-model", providerID: "test" },
+      content: [{ type: "text", text: "Ответ после чтения файла" }],
       tokens: { input: 1_234, output: 0, reasoning: 0, cache: { read: 50, write: 10 } },
       time: { created: 0, completed: 1 },
     })
     const tailUser = textUser("Последний вопрос в хвосте " + "г".repeat(100))
-    const messages = [first, longTool, tailUser]
+    const messages = [first, longTool, answered, tailUser]
     yield* storeMessages(sessionID, messages)
     const doc = SessionLcm.applyLeafNodes(
       SessionLcm.emptyDocument(),
@@ -1561,5 +1569,65 @@ it.effect("context breakdown reports model, scaffold, graph, tail and actual usa
     expect(status.metrics.modelDriftCount).toBe(context.modelDrift ? 1 : 0)
     expect(status.tokensEstimated).toBe(context.estimated)
     expect(context.tail).toBeGreaterThan(SessionLcm.estimateTextTokensModel(SessionRecentText.messageToText(longTool)))
+  }),
+)
+
+it.effect("status context reflects the actually sent prompt under native, shadow and lcm engines", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm()
+    const sessionID = Session.ID.make("ses_lcm_context_engine")
+    yield* insertSession(sessionID)
+    const first = textUser("Привет, первый вопрос " + "а".repeat(100))
+    const usageInput = Math.round(SessionLcm.contextBreakdown([first], SessionLcm.emptyDocument(), 40).model)
+    const answered = Schema.decodeUnknownSync(SessionMessage.Assistant)({
+      id: SessionMessage.ID.create(),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model: { id: "lcm-summary-model", providerID: "test" },
+      content: [{ type: "text", text: "Ответ на первый вопрос" }],
+      tokens: { input: usageInput, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: 0, completed: 1 },
+    })
+    const trailing = textUser("Ещё не отвеченный вопрос " + "б".repeat(100))
+    yield* storeMessages(sessionID, [first, answered, trailing])
+    const doc = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [
+        {
+          messageIds: [first.id],
+          summary: "Краткая сводка первого вопроса " + "с".repeat(300),
+          tokens: 10,
+          level: 1,
+          degraded: false,
+        },
+      ],
+      SessionLcm.emptyControl(),
+    ).doc
+    expect((yield* SessionLcm.compareAndSetDocument(sessionID, undefined, doc)).ok).toBe(true)
+    yield* SessionLcm.writeControl(sessionID, { version: 1, mode: "active", maxNodeId: 1 })
+
+    const statusFor = (engine: SessionLcm.Engine) =>
+      SessionLcm.Service.use((lcm) =>
+        Effect.gen(function* () {
+          const mode = engine === "lcm" ? "active" : engine === "native" ? "native" : undefined
+          yield* SessionLcm.writeControl(sessionID, { version: 1, ...(mode ? { mode } : {}), maxNodeId: 1 })
+          yield* lcm.transform((editor) => editor.configure({ engine }))
+          return yield* lcm.status(sessionID, undefined, 40)
+        }),
+      )
+
+    for (const engine of ["native", "shadow"] as const) {
+      const status = yield* statusFor(engine)
+      expect(status.context!.graph).toBe(0)
+      expect(status.context!.model).toBeCloseTo(usageInput, 0)
+      expect(status.context!.modelDrift).toBe(false)
+      expect(status.tokensEstimated).toBe(0)
+    }
+
+    const lcmStatus = yield* statusFor("lcm")
+    expect(lcmStatus.context!.graph).toBeGreaterThan(0)
+    expect(lcmStatus.tokensEstimated).toBeGreaterThan(0)
+    expect(lcmStatus.context!.model).toBeGreaterThan(usageInput)
   }),
 )

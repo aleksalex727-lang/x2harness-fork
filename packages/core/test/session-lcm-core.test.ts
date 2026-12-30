@@ -701,6 +701,30 @@ describe("SessionLcm context model and breakdown", () => {
     expect(drifting.modelDrift).toBe(true)
   })
 
+  test("context breakdown aligns model with the answered request and ignores trailing turns", () => {
+    const first = user(1, "Привет")
+    const usageInput = 1_050
+    const answered = assistantWithUsage(2, [textPart("Ответ")], {
+      input: usageInput,
+      cacheRead: 0,
+      cacheWrite: 0,
+    })
+    const trailing = user(3, "Длинный неотвеченный вопрос " + "ж".repeat(3_000))
+    const doc = document({ s1: node([first.id]) }, ["s1"], 2)
+    const withTrailing = SessionLcm.contextBreakdown([first, answered, trailing], doc, 100, 1_000)
+    const withoutTrailing = SessionLcm.contextBreakdown([first, answered], doc, 100, 1_000)
+    expect(withTrailing.actual).toBe(usageInput)
+    expect(withTrailing.actual).toBe(withoutTrailing.actual)
+    expect(withTrailing.model).toBeCloseTo(withoutTrailing.model, 8)
+    expect(withTrailing.modelDrift).toBe(false)
+    expect(withoutTrailing.modelDrift).toBe(false)
+
+    // Without provider usage (actual=null) the model estimates the whole current history.
+    const noUsage = SessionLcm.contextBreakdown([first, assistant(2, [textPart("Ответ")]), trailing], doc, 100, 1_000)
+    expect(noUsage.actual).toBeNull()
+    expect(noUsage.model).toBeGreaterThan(withTrailing.model)
+  })
+
   test("planTail budgets a long tool output in full model tokens rather than truncated messageToText", () => {
     const longTool = assistant(4, [toolPart("call_ctx", "bash", { command: "cat" }, "а".repeat(4_000))])
     const messages: SessionMessage.Info[] = [
@@ -723,7 +747,7 @@ describe("SessionLcm context model and breakdown", () => {
 
   test("property: 100 random texts give non-negative additive estimates per char and per message", () => {
     const rand = mulberry32(20261230)
-    const alphabet = "абвгдеёжзиАБВГДЕЁЖЗИabcdefghij0123456789 !?{}[]😀"
+    const alphabet = Array.from("абвгдеёжзиАБВГДЕЁЖЗИabcdefghij0123456789 !?{}[]😀")
     for (let i = 0; i < 100; i++) {
       const length = Math.floor(rand() * 300)
       const a = Array.from({ length }, () => alphabet[Math.floor(rand() * alphabet.length)]!).join("")
@@ -737,6 +761,17 @@ describe("SessionLcm context model and breakdown", () => {
       const msgB = assistant(2, [textPart(b)])
       expect(SessionLcm.estimateMessageTokensModel(msgA)).toBeGreaterThanOrEqual(0)
       expect(SessionLcm.estimateMessageTokensModel(msgB)).toBeGreaterThanOrEqual(0)
+      // Message-level additivity: sum of messages equals the estimate of their concatenated outgoing texts.
+      expect(SessionLcm.estimateMessageTokensModel(msgA) + SessionLcm.estimateMessageTokensModel(msgB)).toBeCloseTo(
+        SessionLcm.estimateTextTokensModel(`[User]: ${a}[Assistant]: ${b}`),
+        8,
+      )
+      expect(SessionLcm.estimateMessageTokensModel(assistant(4, [textPart(a), textPart(b)]))).toBeCloseTo(
+        SessionLcm.estimateMessageTokensModel(assistant(4, [textPart(a)])) +
+          SessionLcm.estimateMessageTokensModel(assistant(4, [textPart(b)])) +
+          SessionLcm.estimateTextTokensModel("\n"),
+        8,
+      )
       const charSum = [...a].reduce(
         (sum, value) => sum + (/[\u0400-\u04FF]/u.test(value) ? 0.672 : 0.231),
         0,

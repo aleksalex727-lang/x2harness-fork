@@ -1132,7 +1132,9 @@ export const layer = Layer.effect(
         if (throttled) yield* Effect.logWarning("LCM rebuild throttled after corruption", { sessionID })
         const control = yield* provideDb(readControl(sessionID))
         const history = messages ?? (yield* provideDb(loadSessionMessages(sessionID)))
-        const context = contextBreakdown(history, doc, keepTokens, settings.contextScaffoldTokens)
+        // Only engine=lcm sends the LCM block; native/shadow and unresolved configs get an empty doc.
+        const effectiveDoc = resolved.ok && resolved.engine === "lcm" ? doc : emptyDocument()
+        const context = contextBreakdown(history, effectiveDoc, keepTokens, settings.contextScaffoldTokens)
         const decision = degradedDecision(doc, control, settings)
         const ack = control.degradedAckSeq ?? 0
         const windowIds = Object.keys(doc.nodes)
@@ -1162,6 +1164,7 @@ export const layer = Layer.effect(
             expandCalls: expandMetrics.get(sessionID)?.calls ?? 0,
             expandHits: expandMetrics.get(sessionID)?.hits ?? 0,
             shadowTokensUsed: control.shadowTokensUsed ?? 0,
+            // Snapshot of the last answered context (0 or 1), not a cumulative session counter.
             modelDriftCount: context.modelDrift ? 1 : 0,
           },
         } satisfies SessionLcmState.Status
@@ -1381,19 +1384,24 @@ export function estimateMessageTokensModel(message: SessionMessage.Info): number
   return estimateTextTokensModel(messageModelText(message))
 }
 
+function lastContextUsage(messages: ReadonlyArray<SessionMessage.Info>) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.type === "assistant" && message.tokens !== undefined) return { index, tokens: message.tokens }
+  }
+  return null
+}
+
 /** Provider-billed context of the last answered step; null when no usage is recorded. */
 export function lastContextTokensActual(
   messages: ReadonlyArray<SessionMessage.Info>,
 ): { input: number; cacheRead: number; cacheWrite: number; total: number } | null {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]
-    if (message.type !== "assistant" || message.tokens === undefined) continue
-    const input = message.tokens.input
-    const cacheRead = message.tokens.cache.read
-    const cacheWrite = message.tokens.cache.write
-    return { input, cacheRead, cacheWrite, total: input + cacheRead + cacheWrite }
-  }
-  return null
+  const usage = lastContextUsage(messages)
+  if (usage === null) return null
+  const input = usage.tokens.input
+  const cacheRead = usage.tokens.cache.read
+  const cacheWrite = usage.tokens.cache.write
+  return { input, cacheRead, cacheWrite, total: input + cacheRead + cacheWrite }
 }
 
 export function validateDocument(
@@ -1637,6 +1645,32 @@ export function renderContext(
   return { messages: [context, ...displayed.slice(covered.size)], block, rootIds: [...doc.roots] }
 }
 
+/** Keep only roots/nodes whose originals all lie inside `scope`, so scoped estimates never hit a coverage hole. */
+function documentWithin(
+  doc: SessionLcmState.Document,
+  scope: ReadonlyArray<SessionMessage.Info>,
+): SessionLcmState.Document {
+  if (doc.roots.length === 0) return doc
+  const ids = new Set<string>(scope.map((message) => message.id))
+  const roots = doc.roots.filter((root) => {
+    const node = doc.nodes[root]
+    return node !== undefined && node.messageIds.every((id) => ids.has(id))
+  })
+  const reachable = new Set<string>()
+  const collect = (id: string) => {
+    if (reachable.has(id)) return
+    reachable.add(id)
+    for (const child of doc.nodes[id]?.childIds ?? []) collect(child)
+  }
+  roots.forEach(collect)
+  const nodes: Record<string, SessionLcmState.Node> = {}
+  for (const id of reachable) {
+    const value = doc.nodes[id]
+    if (value !== undefined) nodes[id] = value
+  }
+  return { ...doc, roots, nodes }
+}
+
 /** Provider fact (if any) alongside the g0-v1 model of the full outgoing prompt. */
 export function contextBreakdown(
   messages: ReadonlyArray<SessionMessage.Info>,
@@ -1644,17 +1678,24 @@ export function contextBreakdown(
   keepTokens: number,
   scaffoldTokens = DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
 ): SessionLcmState.ContextBreakdown {
-  const rendered = renderContext(messages, doc, keepTokens)
-  const tailMessages = rendered.block === "" ? messages.filter(isDisplayed) : rendered.messages.slice(1)
+  const usage = lastContextUsage(messages)
+  // `actual` is the usage of the last answered step: model the exact request that produced it,
+  // excluding that assistant's own response and any unanswered trailing turns. Without usage,
+  // estimate the current full history.
+  const scope = usage === null ? messages : messages.slice(0, usage.index)
+  const rendered = renderContext(scope, documentWithin(doc, scope), keepTokens)
+  const tailMessages = rendered.block === "" ? scope.filter(isDisplayed) : rendered.messages.slice(1)
   const scaffold = Math.max(0, scaffoldTokens)
   const graph = rendered.block === "" ? 0 : estimateTextTokensModel(rendered.block)
   const tail = tailMessages.reduce((sum, message) => sum + estimateMessageTokensModel(message), 0)
-  const estimated =
-    rendered.block === ""
-      ? 0
-      : Token.estimate([rendered.block, ...tailMessages.map(SessionRecentText.messageToText)].join("\n"))
   const model = scaffold + graph + tail
-  const actual = lastContextTokensActual(messages)?.total ?? null
+  const actual = usage === null ? null : usage.tokens.input + usage.tokens.cache.read + usage.tokens.cache.write
+  // Historical `Token.estimate` signal of the currently rendered context; not a drift threshold.
+  const current = renderContext(messages, doc, keepTokens)
+  const estimated =
+    current.block === ""
+      ? 0
+      : Token.estimate([current.block, ...current.messages.slice(1).map(SessionRecentText.messageToText)].join("\n"))
   return {
     actual,
     model,

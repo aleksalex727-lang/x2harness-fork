@@ -108,7 +108,10 @@ export const Status = Schema.Struct({
     expandCalls: NonNegativeInt,
     expandHits: NonNegativeInt,
     shadowTokensUsed: NonNegativeInt,
-    modelDriftCount: NonNegativeInt.pipe(optional),
+    modelDriftCount: NonNegativeInt.pipe(optional).annotate({
+      description:
+        "Snapshot of the last answered context (1 when context.modelDrift is true, else 0), not a cumulative session counter.",
+    }),
   }),
 }).annotate({ identifier: "SessionLcmState.Status" })
 export interface Status extends Schema.Schema.Type<typeof Status> {}
