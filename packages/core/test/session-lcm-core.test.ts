@@ -396,13 +396,14 @@ describe("SessionLcm pure core", () => {
     const doc = document(nodes, ["s1", "s2"], 3)
     const rendered = SessionLcm.renderContext(messages, doc, 15)
     expect(rendered.rootIds).toEqual(["s1", "s2"])
-    expect(rendered.block).toContain("LCM context (lossless): 2 roots, 4 original messages")
+    expect(rendered.block).toContain("LCM context (lossless)\nTools: lcm_describe/lcm_grep/lcm_expand\n")
+    expect(rendered.block).not.toContain("2 roots")
+    expect(rendered.block).not.toContain("4 original messages")
     expect(rendered.block).toContain("[s1 leaf 1")
     expect(rendered.block).toContain(`${messageID(1)}..${messageID(2)}] Root one summary`)
     expect(rendered.block).toContain("degraded")
-    expect(rendered.block).toContain("lcm_describe/lcm_grep/lcm_expand")
     expect(SessionLcm.renderContext(messages, doc, 15).block).toBe(rendered.block)
-    expect(SessionLcm.lcmBlockText(["s1", "s2"].map((id) => ({ id, node: nodes[id] })), 4)).toBe(rendered.block)
+    expect(SessionLcm.lcmBlockText(["s1", "s2"].map((id) => ({ id, node: nodes[id] })))).toBe(rendered.block)
 
     const syntheticBlock = rendered.messages[0]
     expect(syntheticBlock.type).toBe("synthetic")
@@ -423,6 +424,48 @@ describe("SessionLcm pure core", () => {
       block: "",
       rootIds: [],
     })
+  })
+
+  test("renderContext block is append-only when roots grow and tail shifts", () => {
+    const messages: SessionMessage.Info[] = [
+      user(1, "First body"),
+      assistant(2, [textPart("Second body")]),
+      user(3, "Third body"),
+      assistant(3, [toolPart("call_9", "bash", { command: "echo nine" }, "nine output")]),
+      user(4, "Fourth body"),
+    ]
+    const s1 = node([messageID(1), messageID(2)], { summary: "Root one" })
+    const s2 = node([messageID(3), messageID(4)], { summary: "Root two" })
+    const before = SessionLcm.renderContext(messages, document({ s1 }, ["s1"], 2), 2)
+    const after = SessionLcm.renderContext(messages, document({ s1, s2 }, ["s1", "s2"], 3), 1)
+    expect(before.rootIds).toEqual(["s1"])
+    expect(after.rootIds).toEqual(["s1", "s2"])
+    expect(after.block.startsWith(before.block)).toBe(true)
+    expect(after.block.split("\n")[0]).toBe("LCM context (lossless)")
+    expect(after.messages[0]!.type === "synthetic" && after.messages[0]!.text).toBe(after.block)
+  })
+
+  test("property: incremental roots and shifted tails keep the block append-only", () => {
+    const messages: SessionMessage.Info[] = Array.from({ length: 16 }, (_, index) =>
+      index % 2 === 0
+        ? user(index + 1, `User body ${index}`)
+        : assistant(index + 1, [textPart(`Assistant body ${index}`)]),
+    )
+    const nodes: Record<string, SessionLcmState.Node> = {}
+    const roots: string[] = []
+    let previousBlock = ""
+    for (let covered = 2; covered <= 14; covered += 2) {
+      const id = `s${roots.length + 1}`
+      nodes[id] = node([messageID(covered - 1), messageID(covered)], { summary: `Summary ${covered}` })
+      roots.push(id)
+      const rendered = SessionLcm.renderContext(messages, document(nodes, roots, roots.length + 1), covered * 3)
+      expect(rendered.block.startsWith(previousBlock)).toBe(true)
+      expect(rendered.rootIds).toEqual(roots)
+      expect(rendered.messages.slice(1).map((message) => message.id)).toEqual(
+        messages.slice(covered).map((message) => message.id),
+      )
+      previousBlock = rendered.block
+    }
   })
 
   test("renderContext falls back to full context on corrupted document or coverage holes", () => {

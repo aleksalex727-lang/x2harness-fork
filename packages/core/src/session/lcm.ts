@@ -891,7 +891,13 @@ export const layer = Layer.effect(
         if (corrupted !== undefined) return { messages: [...messages], block: "", rootIds: [] }
         // Rendering is read-only: coverage holes fall back to full history without persisting the document.
         // Authoritative reconciliation happens in compact(), which loads the complete session history.
-        return renderContext(messages, doc, keepTokens)
+        const rendered = renderContext(messages, doc, keepTokens)
+        if (doc.roots.length > 0 && rendered.block === "")
+          yield* Effect.logWarning("LCM render fell back to full history", {
+            sessionID,
+            roots: doc.roots.length,
+          })
+        return rendered
       })
 
     const compact = (input: CompactInput) =>
@@ -1517,17 +1523,16 @@ export function planShadowLeaves(messages: ReadonlyArray<SessionMessage.Info>, c
 
 export function lcmBlockText(
   roots: ReadonlyArray<{ id: string; node: SessionLcmState.Node }>,
-  originalCount: number,
 ): string {
   const lines = [
-    `LCM context (lossless): ${roots.length} roots, ${originalCount} original messages`,
+    "LCM context (lossless)",
+    "Tools: lcm_describe/lcm_grep/lcm_expand",
     ...roots.map(({ id, node }) => {
       const first = node.messageIds[0] ?? ""
       const last = node.messageIds[node.messageIds.length - 1] ?? ""
       const degraded = node.degraded ? " [degraded]" : ""
       return `[${id} ${node.kind} ${node.level} ${node.tokens}t ${first}..${last}]${degraded} ${node.summary}`
     }),
-    "Tools: lcm_describe/lcm_grep/lcm_expand",
   ]
   return lines.join("\n")
 }
@@ -1535,20 +1540,15 @@ export function lcmBlockText(
 export function renderContext(
   messages: ReadonlyArray<SessionMessage.Info>,
   doc: SessionLcmState.Document,
-  keepTokens: number,
+  _keepTokens: number,
 ): { messages: SessionMessage.Info[]; block: string; rootIds: string[] } {
-  const { tailStartIndex } = planTail(messages, keepTokens)
   const covered = new Set(doc.roots.flatMap((root) => doc.nodes[root]?.messageIds ?? []))
-  const displayedBeforeTail = messages.slice(0, tailStartIndex).filter(isDisplayed).length
-  const prefix = messages
-    .filter(isDisplayed)
-    .slice(0, covered.size)
-    .map((message) => message.id)
+  const displayed = messages.filter(isDisplayed)
+  const prefix = displayed.slice(0, covered.size).map((message) => message.id)
   const hasCoverageHole =
-    covered.size > displayedBeforeTail ||
+    covered.size > displayed.length ||
     prefix.length !== covered.size ||
-    prefix.some((id) => !covered.has(id)) ||
-    messages.slice(0, tailStartIndex).some((message) => isDisplayed(message) && !covered.has(message.id))
+    prefix.some((id) => !covered.has(id))
   if (
     doc.roots.length === 0 ||
     !validateDocument(doc, new Set(messages.map((message) => message.id))).ok ||
@@ -1556,20 +1556,14 @@ export function renderContext(
   )
     return { messages: [...messages], block: "", rootIds: [] }
 
-  const block = lcmBlockText(
-    doc.roots.map((id) => ({ id, node: doc.nodes[id] })),
-    covered.size,
-  )
+  const block = lcmBlockText(doc.roots.map((id) => ({ id, node: doc.nodes[id] })))
   const context = SessionMessage.Synthetic.make({
     id: SessionMessage.ID.make("msg_lcm_context"),
     type: "synthetic",
     text: block,
     time: { created: messages[0]?.time.created ?? DateTime.makeUnsafe(0) },
   })
-  const tail = messages
-    .slice(tailStartIndex)
-    .filter((message) => isDisplayed(message) && !covered.has(message.id))
-  return { messages: [context, ...tail], block, rootIds: [...doc.roots] }
+  return { messages: [context, ...displayed.slice(covered.size)], block, rootIds: [...doc.roots] }
 }
 
 export function summaryPrompt(

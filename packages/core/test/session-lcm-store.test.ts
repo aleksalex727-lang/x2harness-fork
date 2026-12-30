@@ -306,7 +306,7 @@ describe("SessionLcm store, CAS, control and service", () => {
 
       const unchanged = yield* lcm.render(sid, original, 2)
       expect(unchanged.rootIds).toEqual(["s1", "s2"])
-      expect(unchanged.block).toContain("LCM context (lossless): 2 roots, 4 original messages")
+      expect(unchanged.block.startsWith("LCM context (lossless)\nTools: lcm_describe/lcm_grep/lcm_expand\n[s1 ")).toBe(true)
       expect(unchanged.messages[0].id).toBe(SessionMessage.ID.make("msg_lcm_context"))
       expect((yield* SessionLcm.readDocument(sid)).doc).toEqual(saved.doc)
 
@@ -461,7 +461,7 @@ describe("SessionLcm store, CAS, control and service", () => {
     }),
   )
 
-  it.effect("document covering the last turn renders full context instead of dropping the turn", () =>
+  it.effect("document covering all displayed messages renders the block with an empty tail", () =>
     Effect.gen(function* () {
       const sid = sessionID("tail-coverage")
       const original = messages(4)
@@ -474,12 +474,10 @@ describe("SessionLcm store, CAS, control and service", () => {
       yield* SessionLcm.writeControl(sid, { version: 1, mode: "active", maxNodeId: 1 })
       const lcm = yield* SessionLcm.Service
       const rendered = yield* lcm.render(sid, original, 2)
-      expect(rendered).toEqual({ messages: original, block: "", rootIds: [] })
-      expect(SessionLcm.renderContext(original, applied.doc, 2)).toEqual({
-        messages: original,
-        block: "",
-        rootIds: [],
-      })
+      expect(rendered.rootIds).toEqual(["s1"])
+      expect(rendered.block).toContain("LCM context (lossless)")
+      expect(rendered.messages).toHaveLength(1)
+      expect(SessionLcm.renderContext(original, applied.doc, 2)).toEqual(rendered)
     }),
   )
 

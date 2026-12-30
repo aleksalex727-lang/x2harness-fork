@@ -230,6 +230,29 @@ const textAssistant = (text: string, input = 10) =>
     time: { created: 0, completed: 1 },
   })
 
+const toolAssistant = (output: string, callID: string) =>
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "lcm-summary-model", providerID: "test" },
+    content: [
+      {
+        type: "tool",
+        id: callID,
+        name: "bash",
+        state: {
+          status: "completed",
+          input: { command: `echo ${callID}` },
+          content: [{ type: "text", text: output }],
+        },
+        time: { created: 0 },
+      },
+    ],
+    tokens: { input: 10, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, completed: 1 },
+  })
+
 const tokenText = (tokens: number) => "text".repeat(Math.ceil(tokens / Token.estimate("text")))
 
 const insertSession = (id: Session.ID) =>
@@ -1021,7 +1044,7 @@ it.effect("history deletion invalidates suffix and the next pass rebuilds contig
       (yield* SessionHistory.entriesForRunner(db, sessionID, undefined, "full")).entries.map((e) => e.message),
       40,
     )
-    expect(rendered.block).toContain("3 original messages")
+    expect(rendered.block.startsWith("LCM context (lossless)\nTools: lcm_describe/lcm_grep/lcm_expand\n")).toBe(true)
   }),
 )
 
@@ -1166,6 +1189,89 @@ it.effect("BUG-010: context usage does not erase the LCM document across a legac
     expect(raw.parts.some((p) => p.ref?.messageID === first.id)).toBe(false)
     expect(usage.buckets.some((b) => b.items.some((i) => i.ref?.messageID === SessionMessage.ID.make("msg_lcm_context")))).toBe(true)
     expect(raw.parts.some((p) => p.ref?.messageID === fourth.id)).toBe(true)
+  }),
+)
+
+it.effect("BUG-011: tail shifts keep the rendered block append-only instead of falling back to full history", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_bug011")
+    const session = yield* insertSession(sessionID)
+    const first = textUser(tokenText(40) + " BUG011-OLD-USER")
+    const second = textAssistant(tokenText(40) + " BUG011-OLD-ASSISTANT")
+    const third = textUser(tokenText(40) + " BUG011-TAIL-USER")
+    const fourth = textAssistant(tokenText(10) + " BUG011-TAIL-ASSISTANT")
+    const initial = [first, second, third, fourth]
+    yield* storeMessages(sessionID, initial)
+    const inputID = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, initial), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const lcm = yield* SessionLcm.Service
+    const docBefore = (yield* SessionLcm.readDocument(sessionID)).doc
+    expect(docBefore.roots).toEqual(["s1"])
+    const renderedBefore = yield* lcm.render(sessionID, initial, 40)
+    const statusBefore = yield* lcm.status(sessionID, initial, 40)
+    expect(renderedBefore.rootIds).toEqual(["s1"])
+    expect(renderedBefore.block).toContain("LCM context (lossless)")
+    expect(statusBefore.tokensEstimated).toBeGreaterThan(0)
+
+    const followups = [1, 2, 3].flatMap((turn) => [
+      textUser(`BUG011-TURN-${turn}-USER`),
+      toolAssistant(`BUG011-TURN-${turn}-TOOL-RESULT`, `call_bug011_${turn}`),
+    ])
+    yield* storeMessages(sessionID, followups)
+    const extended = [...initial, ...followups]
+
+    const renderedAfter = yield* lcm.render(sessionID, extended, 40)
+    const statusAfter = yield* lcm.status(sessionID, extended, 40)
+    expect(renderedAfter.block).not.toBe("")
+    expect(renderedAfter.rootIds).toEqual([...docBefore.roots])
+    expect(renderedAfter.block.startsWith(renderedBefore.block)).toBe(true)
+    expect(statusAfter.tokensEstimated).toBeGreaterThan(0)
+    expect((yield* SessionLcm.readDocument(sessionID)).doc).toEqual(docBefore)
+    expect(renderedAfter.messages.slice(1).map((message) => message.id)).toEqual([
+      third.id,
+      fourth.id,
+      ...followups.map((message) => message.id),
+    ])
+    const contextService = yield* SessionContext.Service
+    const loadedContext = yield* contextService.load(yield* contextService.select(sessionID))
+    expect(SessionRecentText.messageToText(loadedContext.messages[0]!).includes(renderedBefore.block)).toBe(true)
+
+    const inputID2 = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: inputID2 }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, extended), inputID: inputID2 }),
+      ),
+    ).toEqual({ status: "completed" })
+    const docAfterCompact = (yield* SessionLcm.readDocument(sessionID)).doc
+    expect(docAfterCompact.roots.slice(0, docBefore.roots.length)).toEqual([...docBefore.roots])
+    expect(docAfterCompact.roots.length).toBeGreaterThan(docBefore.roots.length)
+    const renderedSecond = yield* lcm.render(sessionID, extended, 40)
+    expect(renderedSecond.rootIds).toEqual([...docAfterCompact.roots])
+    expect(renderedSecond.block.startsWith(renderedAfter.block)).toBe(true)
+    expect((yield* SessionLcm.readDocument(sessionID)).doc).toEqual(docAfterCompact)
+    const coveredBefore = new Set(docBefore.roots.flatMap((id) => docBefore.nodes[id].messageIds))
+    const covered = new Set(docAfterCompact.roots.flatMap((id) => docAfterCompact.nodes[id].messageIds))
+    expect([...coveredBefore].every((id) => covered.has(id))).toBe(true)
+    expect([third.id, fourth.id, followups[0]!.id].every((id) => covered.has(id))).toBe(true)
+    expect(covered.size).toBeGreaterThan(coveredBefore.size)
+    expect(renderedSecond.messages.slice(1).some((message) => message.id === third.id)).toBe(false)
+    expect(renderedSecond.messages.slice(1).at(-1)!.id).toBe(followups.at(-1)!.id)
+    expect((yield* lcm.status(sessionID, extended, 40)).tokensEstimated).toBeGreaterThan(0)
+    expect(renderedAfter.messages.some((message) => message.id === third.id)).toBe(true)
+    expect(renderedAfter.messages.some((message) => message.id === followups[followups.length - 1]!.id)).toBe(true)
   }),
 )
 
