@@ -56,7 +56,14 @@ export type Editor = {
 const lcmDetails = (
   result: Pick<
     SessionLcm.CompactResult,
-    "nodes" | "roots" | "messageIds" | "degraded" | "degradedCount" | "tokensWas" | "tokensBecame"
+    | "nodes"
+    | "roots"
+    | "messageIds"
+    | "degraded"
+    | "degradedCount"
+    | "tokensWas"
+    | "tokensBecame"
+    | "prefixRewrittenAtCompaction"
   >,
 ) => ({
   nodes: result.nodes ?? [],
@@ -66,6 +73,9 @@ const lcmDetails = (
   degradedCount: result.degradedCount ?? 0,
   tokensWas: result.tokensWas ?? 0,
   tokensBecame: result.tokensBecame ?? 0,
+  ...(result.prefixRewrittenAtCompaction !== undefined
+    ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
+    : {}),
 })
 
 /** A prompt's size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
@@ -438,6 +448,9 @@ export const layer = Layer.effect(
         ...(result.tokensBecame !== undefined ? { tokensBecame: result.tokensBecame } : {}),
         ...(result.degradedStop !== undefined ? { degradedStop: result.degradedStop } : {}),
         ...(result.mode !== undefined ? { mode: result.mode } : {}),
+        ...(result.prefixRewrittenAtCompaction !== undefined
+          ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
+          : {}),
       }
       if (result.status === "failed") {
         const error: SessionError.Error = result.error ?? {

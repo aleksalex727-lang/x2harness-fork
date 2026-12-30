@@ -7,7 +7,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { SessionLcmState } from "@opencode/schema/session-lcm"
 import { Token } from "@opencode/core/util/token"
-import { DateTime } from "effect"
+import { DateTime, Effect } from "effect"
 
 const created = DateTime.makeUnsafe(1_700_000_000_000)
 const model = { providerID: Provider.ID.make("test-provider"), id: Model.ID.make("test-model") }
@@ -105,6 +105,124 @@ const mulberry32 = (seed: number) => {
 }
 
 describe("SessionLcm pure core", () => {
+  test("condenseRoots folds the oldest roots and deterministicCondensedSummary stays text-free", async () => {
+    const summarizeUnit = SessionLcm.makeSummarizer(() => Effect.succeed({ ok: false, reason: "error" }), {
+      summaryTokens: 60,
+      summarizeTimeoutMs: 100,
+    })
+    const messages: SessionMessage.Info[] = [
+      user(1, "ALPHA-TEXT-SECRET"),
+      assistant(2, [textPart("BETA-TEXT-SECRET")]),
+      user(3, "GAMMA-TEXT-SECRET"),
+      assistant(4, [textPart("DELTA-TEXT-SECRET")]),
+      user(5, "EPSILON-TEXT-SECRET"),
+      assistant(6, [textPart("ZETA-TEXT-SECRET")]),
+    ]
+    const applied = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [
+        { messageIds: [messageID(1), messageID(2)], summary: "First leaf summary", tokens: 4, level: 1, degraded: false },
+        { messageIds: [messageID(3), messageID(4)], summary: "Second leaf summary", tokens: 4, level: 1, degraded: false },
+        { messageIds: [messageID(5), messageID(6)], summary: "Third leaf summary", tokens: 4, level: 1, degraded: false },
+      ],
+      SessionLcm.emptyControl(),
+    )
+    const result = await Effect.runPromise(
+      SessionLcm.condenseRoots(applied.doc, applied.control, summarizeUnit, {
+        condenseFanIn: 2,
+        summaryTokens: 60,
+        summarizeTimeoutMs: 100,
+      }),
+    )
+    expect(result.condensed).toBe(true)
+    expect(result.prefixRewritten).toBe(true)
+    expect(result.doc.roots).toEqual(["s4", "s3"])
+    const condensed = result.doc.nodes["s4"]!
+    expect(condensed.kind).toBe("condensed")
+    expect(condensed.childIds).toEqual(["s1", "s2"])
+    expect(condensed.messageIds).toEqual([messageID(1), messageID(2), messageID(3), messageID(4)])
+    expect(condensed.level).toBe(2)
+    expect(result.doc.nextId).toBe(5)
+    expect(result.control.maxNodeId).toBe(4)
+    expect(SessionLcm.validateDocument(result.doc, new Set(messages.map((message) => message.id))).ok).toBe(true)
+    const deterministic = SessionLcm.deterministicCondensedSummary(
+      condensed.childIds.map((id) => ({ id, node: result.doc.nodes[id] })),
+      60,
+    )
+    expect(deterministic).toBe(condensed.summary)
+    expect(deterministic).not.toContain("ALPHA-TEXT-SECRET")
+    expect(deterministic).toContain("s1")
+    expect(deterministic).toContain("s2")
+    expect(deterministic).toContain(messageID(1))
+    expect(deterministic).toContain(messageID(4))
+
+    const expanded = SessionLcm.expandOriginals(messages, result.doc, { nodeId: "s4", limitChars: 32_000 }, 32_000)
+    const expected = SessionLcm.expandOriginals(messages, result.doc, { messageIds: condensed.messageIds }, 32_000)
+    expect(expanded.text).toBe(expected.text)
+    expect(expanded.text).toContain("ALPHA-TEXT-SECRET")
+    expect(expanded.text).toContain("DELTA-TEXT-SECRET")
+    expect(expanded.text).not.toContain("EPSILON-TEXT-SECRET")
+  })
+
+  test("property: 100 random DAGs with condensation validate, expand to originals and keep stable ids", async () => {
+    const rand = mulberry32(20261231)
+    const summarizeUnit = SessionLcm.makeSummarizer(() => Effect.succeed({ ok: true, text: "Deterministic condensing summary" }), {
+      summaryTokens: 60,
+      summarizeTimeoutMs: 100,
+    })
+    for (let iteration = 0; iteration < 100; iteration++) {
+      const messages: SessionMessage.Info[] = []
+      const pairs = 4 + Math.floor(rand() * 7)
+      let id = 1
+      for (let turn = 0; turn < pairs; turn++) {
+        messages.push(user(id++, `DAG-${iteration}-${turn}-USER`))
+        messages.push(assistant(id++, [textPart(`DAG-${iteration}-${turn}-ASSISTANT`)]))
+      }
+      const validIds = new Set(messages.map((message) => message.id))
+      const fanIn = 2 + Math.floor(rand() * 3)
+      const config = { condenseFanIn: fanIn, summaryTokens: 60, summarizeTimeoutMs: 100 }
+      const { chunks } = SessionLcm.planLeaves(messages, [], {}, 1, 4)
+      const leaves = await Effect.runPromise(
+        SessionLcm.buildLeaves(chunks, new Map(messages.map((message) => [message.id, message])), summarizeUnit, config),
+      )
+      let { doc, control } = SessionLcm.applyLeafNodes(SessionLcm.emptyDocument(), leaves, SessionLcm.emptyControl())
+      const startIds = new Set(Object.keys(doc.nodes))
+      const startNextId = doc.nextId
+      let condensedAny = false
+      for (let round = 0; round < 6; round++) {
+        const outcome = await Effect.runPromise(SessionLcm.condenseRoots(doc, control, summarizeUnit, config))
+        doc = outcome.doc
+        control = outcome.control
+        condensedAny = condensedAny || outcome.condensed
+        const checked = SessionLcm.validateDocument(doc, validIds)
+        expect(checked.errors).toEqual([])
+        expect(checked.ok).toBe(true)
+        if (!outcome.condensed) break
+      }
+      expect(condensedAny).toBe(true)
+      expect(doc.nextId).toBeGreaterThanOrEqual(startNextId)
+      for (const id of startIds) expect(doc.nodes[id]).toBeDefined()
+      for (const root of doc.roots) {
+        const node = doc.nodes[root]!
+        const expected = SessionLcm.expandOriginals(messages, doc, { messageIds: node.messageIds }, 32_000)
+        const full = SessionLcm.expandOriginals(messages, doc, { nodeId: root }, 32_000)
+        expect(full.text).toBe(expected.text)
+        const pages: string[] = []
+        let offset = 0
+        for (let page = 0; page < 20; page++) {
+          const slice = SessionLcm.expandOriginals(messages, doc, { nodeId: root, offset, limitChars: 50 }, 32_000)
+          pages.push(slice.text)
+          if (slice.nextOffset === undefined) break
+          offset = slice.nextOffset
+        }
+        expect(pages.join("")).toBe(full.text)
+      }
+      expect(doc.roots.flatMap((root) => doc.nodes[root]!.messageIds)).toEqual(
+        messages.slice(0, messages.length - 2).map((message) => message.id),
+      )
+    }
+  })
+
   test("property: 200 random histories keep a valid contiguous DAG with stable ids", () => {
     const rand = mulberry32(20261230)
     for (let iteration = 0; iteration < 200; iteration++) {

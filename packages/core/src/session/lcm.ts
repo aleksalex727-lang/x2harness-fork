@@ -180,6 +180,7 @@ export type CompactResult = {
   readonly error?: SessionError.Error
   readonly degradedStop?: boolean
   readonly mode?: Mode
+  readonly prefixRewrittenAtCompaction?: boolean
 }
 
 /** A headless LCM does not wait forever for an interactive degraded-choice form. */
@@ -220,6 +221,7 @@ export type LcmMetricsEntry = {
   readonly nativeCachedTokens?: number
   readonly nativePromptTokens?: number
   readonly modelDrift?: boolean
+  readonly prefixRewrittenAtCompaction?: boolean
 }
 
 export type LcmMetricsReport = {
@@ -231,6 +233,7 @@ export type LcmMetricsReport = {
   readonly p95LatencyDeltaRatio?: number
   readonly cacheHitDrop?: number
   readonly modelDriftCount: number
+  readonly prefixRewriteCount: number
 }
 
 export type ShadowInput = {
@@ -431,6 +434,7 @@ export function buildMetricsReport(entries: ReadonlyArray<LcmMetricsEntry>): Lcm
     p95LatencyDeltaRatio: latencyDelta !== undefined && Number.isFinite(latencyDelta) ? latencyDelta : undefined,
     cacheHitDrop: hitDrop !== undefined && Number.isFinite(hitDrop) ? hitDrop : undefined,
     modelDriftCount: entries.filter((entry) => entry.modelDrift === true).length,
+    prefixRewriteCount: entries.filter((entry) => entry.prefixRewrittenAtCompaction === true).length,
   }
 }
 
@@ -955,13 +959,15 @@ export const layer = Layer.effect(
           if (chunks.length === 0)
             return working.roots.length === 0
               ? { status: "skipped" as const, reason: "nothing-to-compact" as const }
-              : summary({ status: "completed" as const })
+              : summary({ status: "completed" as const, prefixRewrittenAtCompaction: false })
 
           const leaves = yield* buildLeaves(chunks, messageById, summarizeUnit, resolved.config, input.model)
 
           const applied = applyLeafNodes(working, leaves, control)
+          // Condensation is allowed only at the compaction epoch boundary, before CAS.
+          const condensed = yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
           const saved = yield* provideDb(
-            compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, applied.doc),
+            compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, condensed.doc),
           )
           if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, working.nodes)
           const rendered = renderContext(messages, saved.doc, input.keepTokens)
@@ -970,6 +976,7 @@ export const layer = Layer.effect(
             roots: rendered.rootIds,
             messageIds: rendered.rootIds.flatMap((id) => saved.doc.nodes[id].messageIds),
             degradedCount,
+            prefixRewrittenAtCompaction: condensed.prefixRewritten,
             tokensBecame: Token.estimate(
               [rendered.block, ...rendered.messages.slice(1).map(messageText)].filter(Boolean).join("\n"),
             ),
@@ -1166,6 +1173,7 @@ export const layer = Layer.effect(
             shadowTokensUsed: control.shadowTokensUsed ?? 0,
             // Snapshot of the last answered context (0 or 1), not a cumulative session counter.
             modelDriftCount: context.modelDrift ? 1 : 0,
+            prefixRewrittenAtCompaction: doc.prefixRewrittenAtCompaction ?? false,
           },
         } satisfies SessionLcmState.Status
       })
@@ -1411,6 +1419,8 @@ export function validateDocument(
   const errors: string[] = []
   if (doc.version !== 1) errors.push("invalid version")
   if (!Number.isInteger(doc.nextId) || doc.nextId < 1) errors.push("invalid nextId")
+  if (doc.prefixRewrittenAtCompaction !== undefined && typeof doc.prefixRewrittenAtCompaction !== "boolean")
+    errors.push("invalid prefixRewrittenAtCompaction")
 
   const keys = Object.keys(doc.nodes)
   for (const id of keys) {
@@ -1448,12 +1458,16 @@ export function validateDocument(
 
   if (doc.roots.length !== new Set(doc.roots).size) errors.push("duplicate roots")
   const covered = new Set<string>()
-  let previousRootNumber = 0
-  for (const root of doc.roots) {
-    if (nodeIDPattern.test(root)) {
-      const number = nodeNumber(root)
-      if (number <= previousRootNumber) errors.push(`roots out of order at ${root}`)
-      previousRootNumber = number
+  let previousLeafRootNumber = 0
+  for (const [index, root] of doc.roots.entries()) {
+    // Condensation replaces the oldest roots with a fresh (higher) id at the head of `roots`,
+    // while the remaining roots keep ascending ids after it.
+    if (index !== 0 || !(root in doc.nodes) || doc.nodes[root].kind !== "condensed") {
+      if (nodeIDPattern.test(root)) {
+        const number = nodeNumber(root)
+        if (number <= previousLeafRootNumber) errors.push(`roots out of order at ${root}`)
+        previousLeafRootNumber = number
+      }
     }
     if (!(root in doc.nodes)) {
       errors.push(`missing root ${root}`)
@@ -1774,6 +1788,84 @@ export function deterministicSummary(
     return [`[${message.type} ${message.id}] ${takeEdges(messageText(message))}`, ...tools].join(" | ")
   })
   return truncateByChars(lines.join("\n"), Math.max(1, Math.floor(summaryTokens) * 4 - 14))
+}
+
+/** L3 condensed summary built only from child node metadata, never from message text. */
+export function deterministicCondensedSummary(
+  children: ReadonlyArray<{ readonly id: string; readonly node: SessionLcmState.Node }>,
+  summaryTokens: number,
+): string {
+  const lines = [
+    "L3 deterministic condensed summary (no message text):",
+    ...children.map(({ id, node }) => {
+      const first = node.messageIds[0] ?? ""
+      const last = node.messageIds[node.messageIds.length - 1] ?? ""
+      return `[${id} ${node.kind} L${node.level}${node.degraded ? " degraded" : ""} ${first}..${last} ${node.messageIds.length} msgs ${node.tokens}t]`
+    }),
+  ]
+  return truncateByChars(lines.join("\n"), Math.max(1, Math.floor(summaryTokens) * 4 - 14))
+}
+
+/** Fold the oldest `condenseFanIn` roots into one condensed root at a compaction epoch boundary. */
+export function condenseRoots(
+  doc: SessionLcmState.Document,
+  control: SessionLcmState.Control,
+  summarizeUnit: ReturnType<typeof makeSummarizer>,
+  config: Pick<LcmConfig, "condenseFanIn" | "summaryTokens" | "summarizeTimeoutMs">,
+): Effect.Effect<{
+  readonly doc: SessionLcmState.Document
+  readonly control: SessionLcmState.Control
+  readonly condensed: boolean
+  readonly prefixRewritten: boolean
+}> {
+  return Effect.gen(function* () {
+    const fanIn = Math.max(2, Math.floor(config.condenseFanIn))
+    let current = doc
+    let condensed = false
+    while (current.roots.length > fanIn) {
+      const childIds = current.roots.slice(0, fanIn)
+      const children = childIds.map((id) => ({ id, node: current.nodes[id] }))
+      const messageIds = children.flatMap((child) => [...child.node.messageIds])
+      const attempt = yield* summarizeUnit(
+        messageIds,
+        children.map((child) => child.node.summary).join("\n"),
+        [],
+      )
+      const meta = condensedMeta(children.map((child) => child.node))
+      const summary =
+        attempt.level === 3 ? deterministicCondensedSummary(children, config.summaryTokens) : attempt.summary
+      const id = `s${current.nextId}`
+      const nextDoc: SessionLcmState.Document = {
+        ...current,
+        nextId: current.nextId + 1,
+        nodes: {
+          ...current.nodes,
+          [id]: {
+            kind: "condensed",
+            messageIds,
+            childIds,
+            summary,
+            tokens: Token.estimate(summary),
+            level: meta.level,
+            degraded: meta.degraded || attempt.degraded,
+            createdAt: Date.now(),
+          },
+        },
+        roots: [id, ...current.roots.slice(fanIn)],
+        prefixRewrittenAtCompaction: true,
+      }
+      const checked = validateDocument(nextDoc)
+      if (!checked.ok) throw new Error(`LCM invalid document after condenseRoots: ${checked.errors.join("; ")}`)
+      current = nextDoc
+      condensed = true
+    }
+    return {
+      doc: { ...current, prefixRewrittenAtCompaction: condensed },
+      control: { ...control, maxNodeId: Math.max(control.maxNodeId, current.nextId - 1) },
+      condensed,
+      prefixRewritten: condensed,
+    }
+  })
 }
 
 export function degradedDecision(
@@ -2264,6 +2356,20 @@ const sliceChars = (text: string, offset: number, limitChars: number): string =>
   return text.slice(offset, end)
 }
 
+/** Walk `childIds` chronologically so condensed nodes expand to every descendant original. */
+function collectNodeMessageIds(
+  doc: SessionLcmState.Document,
+  nodeId: string,
+  seen: Set<string>,
+): string[] {
+  if (seen.has(nodeId)) throw new Error("Unknown LCM node")
+  seen.add(nodeId)
+  const node = doc.nodes[nodeId]
+  if (!node) throw new Error("Unknown LCM node")
+  if (node.childIds.length === 0) return [...node.messageIds]
+  return node.childIds.flatMap((child) => collectNodeMessageIds(doc, child, seen))
+}
+
 export function expandOriginals(
   messages: ReadonlyArray<SessionMessage.Info>,
   doc: SessionLcmState.Document,
@@ -2278,8 +2384,8 @@ export function expandOriginals(
   const limitChars = input.limitChars ?? Math.min(Math.max(1, maxExpandChars), 32_000)
   if (!Number.isInteger(limitChars) || limitChars < 1 || limitChars > 32_000) throw new Error("Invalid LCM expand limitChars")
 
-  const ids: ReadonlyArray<string> = nodeId !== undefined ? (doc.nodes[nodeId]?.messageIds ?? []) : (messageIds ?? [])
-  if (nodeId !== undefined && doc.nodes[nodeId] === undefined) throw new Error("Unknown LCM node")
+  const ids: ReadonlyArray<string> =
+    nodeId !== undefined ? collectNodeMessageIds(doc, nodeId, new Set()) : (messageIds ?? [])
   const positions = new Map<string, number>(messages.map((message, index) => [message.id, index]))
   const selected = [...new Set(ids)]
     .map((id) => {

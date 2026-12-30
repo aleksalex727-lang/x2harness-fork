@@ -1234,6 +1234,7 @@ it.effect("BUG-011: tail shifts keep the rendered block append-only instead of f
     const statusAfter = yield* lcm.status(sessionID, extended, 40)
     expect(renderedAfter.block).not.toBe("")
     expect(renderedAfter.rootIds).toEqual([...docBefore.roots])
+    expect(renderedAfter.block).toBe(renderedBefore.block)
     expect(renderedAfter.block.startsWith(renderedBefore.block)).toBe(true)
     expect(statusAfter.tokensEstimated).toBeGreaterThan(0)
     expect((yield* SessionLcm.readDocument(sessionID)).doc).toEqual(docBefore)
@@ -1629,5 +1630,126 @@ it.effect("status context reflects the actually sent prompt under native, shadow
     expect(lcmStatus.context!.graph).toBeGreaterThan(0)
     expect(lcmStatus.tokensEstimated).toBeGreaterThan(0)
     expect(lcmStatus.context!.model).toBeGreaterThan(usageInput)
+  }),
+)
+
+it.effect("P0.1/P0.3: compaction condenses old roots, lcm_expand returns originals and ordinary turns keep byte prefix", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 45, summaryTokens: 60, condenseFanIn: 4 })
+    yield* SessionCompaction.Service.use((compaction) =>
+      compaction.transform((editor) => editor.configure({ keep: 10 })),
+    )
+    const sessionID = Session.ID.make("ses_lcm_epochs")
+    const session = yield* insertSession(sessionID)
+    const pair = (index: number) => [
+      textUser(`EPOCH-${index}-USER ` + "u".repeat(50)),
+      textAssistant(`EPOCH-${index}-ANSWER ` + "a".repeat(50)),
+    ]
+    const initial = [0, 1, 2].flatMap(pair)
+    yield* storeMessages(sessionID, initial)
+    const lcm = yield* SessionLcm.Service
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+
+    const firstInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: firstInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, initial), inputID: firstInput }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const firstDoc = (yield* SessionLcm.readDocument(sessionID)).doc
+    expect(firstDoc.roots).toEqual(["s1", "s2"])
+    expect(firstDoc.prefixRewrittenAtCompaction).toBe(false)
+    const firstStatus = yield* lcm.status(sessionID, initial, 10)
+    expect(firstStatus.metrics.prefixRewrittenAtCompaction).toBe(false)
+    const renderedBefore = yield* lcm.render(sessionID, initial, 10)
+    expect(renderedBefore.block.startsWith("LCM context (lossless)\nTools: lcm_describe/lcm_grep/lcm_expand\n")).toBe(true)
+    expect(renderedBefore.rootIds).toEqual(["s1", "s2"])
+    const firstEnded = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(firstEnded.metadata?.prefixRewrittenAtCompaction).toBe(false)
+
+    // Ordinary turn inside the epoch: no KV writes, no root line rewrite, no epoch metric flip.
+    const turn = pair(3)
+    yield* storeMessages(sessionID, turn)
+    const extended = [...initial, ...turn]
+    const renderedAfterTurn = yield* lcm.render(sessionID, extended, 10)
+    expect(renderedAfterTurn.block).toBe(renderedBefore.block)
+    expect(renderedAfterTurn.block.startsWith(renderedBefore.block)).toBe(true)
+    expect(renderedAfterTurn.rootIds).toEqual(["s1", "s2"])
+    expect((yield* SessionLcm.readDocument(sessionID)).doc).toEqual(firstDoc)
+    expect((yield* lcm.status(sessionID, extended, 10)).metrics.prefixRewrittenAtCompaction).toBe(false)
+
+    const extra = [...pair(4), ...pair(5)]
+    yield* storeMessages(sessionID, extra)
+    const finalMessages = [...extended, ...extra]
+    const secondInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: secondInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, finalMessages), inputID: secondInput }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const secondDoc = (yield* SessionLcm.readDocument(sessionID)).doc
+    expect(SessionLcm.validateDocument(secondDoc, new Set(finalMessages.map((message) => message.id))).ok).toBe(true)
+    expect(secondDoc.roots).toEqual(["s6", "s5"])
+    expect(secondDoc.prefixRewrittenAtCompaction).toBe(true)
+    const condensed = secondDoc.nodes["s6"]!
+    expect(condensed.kind).toBe("condensed")
+    expect(condensed.childIds).toEqual(["s1", "s2", "s3", "s4"])
+    expect(condensed.messageIds).toEqual([...initial, ...turn].map((message) => message.id))
+    expect(
+      SessionLcm.condensedMeta(["s1", "s2", "s3", "s4"].map((id) => secondDoc.nodes[id]!)),
+    ).toEqual({
+      level: condensed.level,
+      degraded: condensed.degraded,
+    })
+    const secondStatus = yield* lcm.status(sessionID, finalMessages, 10)
+    expect(secondStatus.metrics.prefixRewrittenAtCompaction).toBe(true)
+    expect(secondStatus.roots.map((node) => node.id)).toEqual(["s6", "s5"])
+    expect(secondStatus.nodes.map((node) => node.id)).toEqual(["s1", "s2", "s3", "s4", "s5", "s6"])
+    const secondEnded = observed.events.filter((event) => event.type === SessionEvent.Compaction.Ended.type).at(-1)!
+    expect(secondEnded.metadata?.prefixRewrittenAtCompaction).toBe(true)
+
+    const expanded = yield* lcm.expand(sessionID, { nodeId: "s6" })
+    const expected = SessionLcm.expandOriginals(
+      finalMessages,
+      secondDoc,
+      { messageIds: condensed.messageIds },
+      8_000,
+    ).text
+    expect(expanded.text).toBe(expected)
+    for (const index of [0, 1, 2, 3]) {
+      expect(expanded.text.indexOf(`EPOCH-${index}-USER`)).toBeLessThan(
+        expanded.text.indexOf(`EPOCH-${index}-ANSWER`),
+      )
+      if (index > 0)
+        expect(expanded.text.indexOf(`EPOCH-${index - 1}-ANSWER`)).toBeLessThan(
+          expanded.text.indexOf(`EPOCH-${index}-USER`),
+        )
+    }
+    expect(expanded.text).not.toContain("EPOCH-4-USER")
+    expect(expanded.nextOffset).toBeUndefined()
+    const paged = yield* lcm.expand(sessionID, { nodeId: "s6", limitChars: 60 })
+    expect(paged.text.length).toBeGreaterThan(0)
+    expect(paged.nextOffset).toBeDefined()
+    let pages = paged.text
+    let offset = paged.nextOffset!
+    while (offset < expected.length) {
+      const next = yield* lcm.expand(sessionID, { nodeId: "s6", offset, limitChars: 60 })
+      pages += next.text
+      if (next.nextOffset === undefined) break
+      offset = next.nextOffset
+    }
+    expect(pages).toBe(expected)
+    const foreign = yield* lcm.expand(sessionID, { nodeId: "s99" }).pipe(Effect.exit)
+    expect(Exit.isFailure(foreign)).toBe(true)
   }),
 )

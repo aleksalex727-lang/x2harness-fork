@@ -56,6 +56,9 @@ export const Document = Schema.Struct({
   nextId: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
   nodes: Schema.Record(NodeID, Node),
   roots: Schema.Array(NodeID),
+  prefixRewrittenAtCompaction: Schema.Boolean.pipe(optional).annotate({
+    description: "True when the last compaction rewrote the root prefix by condensing old roots.",
+  }),
 }).annotate({ identifier: "SessionLcmState.Document" })
 export interface Document extends Schema.Schema.Type<typeof Document> {}
 
@@ -111,6 +114,9 @@ export const Status = Schema.Struct({
     modelDriftCount: NonNegativeInt.pipe(optional).annotate({
       description:
         "Snapshot of the last answered context (1 when context.modelDrift is true, else 0), not a cumulative session counter.",
+    }),
+    prefixRewrittenAtCompaction: Schema.Boolean.pipe(optional).annotate({
+      description: "Snapshot of the last compaction (false when no root prefix rewrite occurred).",
     }),
   }),
 }).annotate({ identifier: "SessionLcmState.Status" })
