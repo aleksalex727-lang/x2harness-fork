@@ -36,7 +36,12 @@ export type Settings = {
   degradedWindow: number
   degradedStopShare: number
   degradedStopConsecutive: number
+  contextScaffoldTokens: number
 }
+
+/** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
+export const CONTEXT_WEIGHTS_VERSION = "g0-v1"
+export const DEFAULT_CONTEXT_SCAFFOLD_TOKENS = 20_565
 
 export const DEFAULT_SETTINGS: Settings = {
   engine: "native",
@@ -51,6 +56,7 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedWindow: 20,
   degradedStopShare: 0.25,
   degradedStopConsecutive: 2,
+  contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
 }
 
 export type Editor = {
@@ -128,6 +134,7 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.degradedWindow, 1)) return "degradedWindow"
   if (!isShare(settings.degradedStopShare, 0, 1)) return "degradedStopShare"
   if (!isInt(settings.degradedStopConsecutive, 1)) return "degradedStopConsecutive"
+  if (!isInt(settings.contextScaffoldTokens, 0)) return "contextScaffoldTokens"
   return undefined
 }
 
@@ -212,6 +219,7 @@ export type LcmMetricsEntry = {
   readonly promptTokens?: number
   readonly nativeCachedTokens?: number
   readonly nativePromptTokens?: number
+  readonly modelDrift?: boolean
 }
 
 export type LcmMetricsReport = {
@@ -222,6 +230,7 @@ export type LcmMetricsReport = {
   readonly medianCostRatio: number
   readonly p95LatencyDeltaRatio?: number
   readonly cacheHitDrop?: number
+  readonly modelDriftCount: number
 }
 
 export type ShadowInput = {
@@ -421,6 +430,7 @@ export function buildMetricsReport(entries: ReadonlyArray<LcmMetricsEntry>): Lcm
     medianCostRatio: median(costRatios) ?? 0,
     p95LatencyDeltaRatio: latencyDelta !== undefined && Number.isFinite(latencyDelta) ? latencyDelta : undefined,
     cacheHitDrop: hitDrop !== undefined && Number.isFinite(hitDrop) ? hitDrop : undefined,
+    modelDriftCount: entries.filter((entry) => entry.modelDrift === true).length,
   }
 }
 
@@ -783,17 +793,6 @@ const loadSessionMessages = (sessionID: Session.ID) =>
     return yield* SessionHistory.load(db, sessionID, "full").pipe(Effect.orElseSucceed(() => []))
   })
 
-const renderWithDoc = (
-  resolved: ResolvedConfig,
-  doc: SessionLcmState.Document,
-  messages: ReadonlyArray<SessionMessage.Info>,
-  keepTokens: number,
-) => {
-  if (!resolved.ok || resolved.engine === "native" || doc.roots.length === 0)
-    return { messages: [...messages], block: "", rootIds: [] }
-  return renderContext(messages, doc, keepTokens)
-}
-
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -1133,10 +1132,7 @@ export const layer = Layer.effect(
         if (throttled) yield* Effect.logWarning("LCM rebuild throttled after corruption", { sessionID })
         const control = yield* provideDb(readControl(sessionID))
         const history = messages ?? (yield* provideDb(loadSessionMessages(sessionID)))
-        const rendered = renderWithDoc(resolved, doc, history, keepTokens)
-        const tokensEstimated = rendered.block
-          ? Token.estimate([rendered.block, ...rendered.messages.slice(1).map(SessionRecentText.messageToText)].join("\n"))
-          : 0
+        const context = contextBreakdown(history, doc, keepTokens, settings.contextScaffoldTokens)
         const decision = degradedDecision(doc, control, settings)
         const ack = control.degradedAckSeq ?? 0
         const windowIds = Object.keys(doc.nodes)
@@ -1151,7 +1147,8 @@ export const layer = Layer.effect(
           manualOnly: resolved.ok ? resolved.manualOnly : false,
           roots: doc.roots.map((id) => nodeView(id, doc.nodes[id])),
           nodes: nodeViews(doc),
-          tokensEstimated,
+          tokensEstimated: context.estimated,
+          context,
           degraded: {
             total: Object.values(doc.nodes).filter((node) => node.degraded).length,
             window: decision.windowSize,
@@ -1165,6 +1162,7 @@ export const layer = Layer.effect(
             expandCalls: expandMetrics.get(sessionID)?.calls ?? 0,
             expandHits: expandMetrics.get(sessionID)?.hits ?? 0,
             shadowTokensUsed: control.shadowTokensUsed ?? 0,
+            modelDriftCount: context.modelDrift ? 1 : 0,
           },
         } satisfies SessionLcmState.Status
       })
@@ -1322,8 +1320,81 @@ const withSliceText = (
   text: string,
 ): SessionMessage.Info =>
   message.type === "assistant" ? { ...message, content: [{ type: "text", text }] } : { ...message, text }
-const messageTokens = (message: SessionMessage.Info) => Token.estimate(messageText(message))
 const isTurnStart = (message: SessionMessage.Info) => message.type === "user" || message.type === "synthetic"
+
+const CONTEXT_WEIGHTS = Object.freeze({ cyrillic: 0.672, other: 0.231 })
+const CYRILLIC_CHAR = /[\u0400-\u04FF]/u
+const MODEL_DRIFT_TOLERANCE = 0.10
+
+/** Full outgoing representation of one message: untruncated tool results and reasoning included. */
+function messageModelText(message: SessionMessage.Info): string {
+  switch (message.type) {
+    case "compaction":
+    case "system":
+      return ""
+    case "user": {
+      const skills =
+        message.skills?.flatMap((skill) =>
+          skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`],
+        ) ?? []
+      const files =
+        message.files?.map((file) => {
+          const name = file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")
+          return `[Attached ${file.mime}: ${name}]`
+        }) ?? []
+      return [...skills, `[User]: ${message.text}`, ...files].join("\n")
+    }
+    case "location-switched":
+      return `[User]: The working directory has been changed to ${message.location.directory}.`
+    case "assistant":
+      return message.content
+        .flatMap((part) => {
+          if (part.type === "text") return [`[Assistant]: ${part.text}`]
+          if (part.type === "reasoning") return [`[Assistant reasoning]: ${part.text}`]
+          const input = typeof part.state.input === "string" ? part.state.input : JSON.stringify(part.state.input)
+          const call = `[Assistant tool call]: ${part.name}(${input})`
+          if (part.state.status === "completed")
+            return [call, `[Tool result]: ${SessionRecentText.serializeToolContent(part.state.content)}`]
+          if (part.state.status === "error") return [call, `[Tool error]: ${part.state.error.message}`]
+          return [call]
+        })
+        .join("\n")
+    case "synthetic":
+      return `[Synthetic context]: ${message.text}`
+    case "skill":
+      return `[Skill activated: ${message.name}]\n${message.text}`
+    case "shell":
+      if (message.metadata?.background === true) return ""
+      return `[Shell]: ${message.command}\n${message.output?.output ?? ""}`
+    default:
+      return ""
+  }
+}
+
+export function estimateTextTokensModel(text: string): number {
+  let tokens = 0
+  for (const char of text) tokens += CYRILLIC_CHAR.test(char) ? CONTEXT_WEIGHTS.cyrillic : CONTEXT_WEIGHTS.other
+  return tokens
+}
+
+export function estimateMessageTokensModel(message: SessionMessage.Info): number {
+  return estimateTextTokensModel(messageModelText(message))
+}
+
+/** Provider-billed context of the last answered step; null when no usage is recorded. */
+export function lastContextTokensActual(
+  messages: ReadonlyArray<SessionMessage.Info>,
+): { input: number; cacheRead: number; cacheWrite: number; total: number } | null {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message.type !== "assistant" || message.tokens === undefined) continue
+    const input = message.tokens.input
+    const cacheRead = message.tokens.cache.read
+    const cacheWrite = message.tokens.cache.write
+    return { input, cacheRead, cacheWrite, total: input + cacheRead + cacheWrite }
+  }
+  return null
+}
 
 export function validateDocument(
   doc: SessionLcmState.Document,
@@ -1434,7 +1505,7 @@ export function planTail(
   let tokens = 0
   while (index > 0 && tokens < budget) {
     index--
-    tokens += messageTokens(messages[index])
+    tokens += estimateMessageTokensModel(messages[index])
   }
   while (index > 0 && !isTurnStart(messages[index])) index--
   return { tailStartIndex: index, tailMessageIds: messages.slice(index).map((message) => message.id) }
@@ -1564,6 +1635,36 @@ export function renderContext(
     time: { created: messages[0]?.time.created ?? DateTime.makeUnsafe(0) },
   })
   return { messages: [context, ...displayed.slice(covered.size)], block, rootIds: [...doc.roots] }
+}
+
+/** Provider fact (if any) alongside the g0-v1 model of the full outgoing prompt. */
+export function contextBreakdown(
+  messages: ReadonlyArray<SessionMessage.Info>,
+  doc: SessionLcmState.Document,
+  keepTokens: number,
+  scaffoldTokens = DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
+): SessionLcmState.ContextBreakdown {
+  const rendered = renderContext(messages, doc, keepTokens)
+  const tailMessages = rendered.block === "" ? messages.filter(isDisplayed) : rendered.messages.slice(1)
+  const scaffold = Math.max(0, scaffoldTokens)
+  const graph = rendered.block === "" ? 0 : estimateTextTokensModel(rendered.block)
+  const tail = tailMessages.reduce((sum, message) => sum + estimateMessageTokensModel(message), 0)
+  const estimated =
+    rendered.block === ""
+      ? 0
+      : Token.estimate([rendered.block, ...tailMessages.map(SessionRecentText.messageToText)].join("\n"))
+  const model = scaffold + graph + tail
+  const actual = lastContextTokensActual(messages)?.total ?? null
+  return {
+    actual,
+    model,
+    scaffold,
+    graph,
+    tail,
+    estimated,
+    modelDrift: actual !== null && actual > 0 && Math.abs(model - actual) / actual > MODEL_DRIFT_TOLERANCE,
+    weightsVersion: CONTEXT_WEIGHTS_VERSION,
+  }
 }
 
 export function summaryPrompt(
@@ -1725,7 +1826,10 @@ export function overflowKeepTokens(messages: ReadonlyArray<SessionMessage.Info>,
       break
     }
   }
-  const minimum = Math.max(1, messages.slice(lastTurnStart).reduce((sum, message) => sum + messageTokens(message), 0))
+  const minimum = Math.max(
+    1,
+    messages.slice(lastTurnStart).reduce((sum, message) => sum + estimateMessageTokensModel(message), 0),
+  )
   if (planTail(messages, keepTokens).tailStartIndex === 0) return minimum
   return Math.max(minimum, Math.floor(keepTokens / 2))
 }

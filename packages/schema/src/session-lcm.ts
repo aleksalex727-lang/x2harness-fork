@@ -73,6 +73,20 @@ export const NodeView = Schema.Struct({ id: NodeID, ...Node.fields }).annotate({
 })
 export interface NodeView extends Schema.Schema.Type<typeof NodeView> {}
 
+const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
+
+export const ContextBreakdown = Schema.Struct({
+  actual: Schema.NullOr(NonNegativeFinite),
+  model: NonNegativeFinite,
+  scaffold: NonNegativeFinite,
+  graph: NonNegativeFinite,
+  tail: NonNegativeFinite,
+  estimated: NonNegativeFinite,
+  modelDrift: Schema.Boolean,
+  weightsVersion: Schema.String,
+}).annotate({ identifier: "SessionLcmState.ContextBreakdown" })
+export interface ContextBreakdown extends Schema.Schema.Type<typeof ContextBreakdown> {}
+
 export const Status = Schema.Struct({
   engine: Engine,
   configuredEngine: Engine,
@@ -80,6 +94,7 @@ export const Status = Schema.Struct({
   roots: Schema.Array(NodeView),
   nodes: Schema.Array(NodeView),
   tokensEstimated: NonNegativeInt,
+  context: ContextBreakdown.pipe(optional),
   degraded: Schema.Struct({
     total: NonNegativeInt,
     window: NonNegativeInt,
@@ -93,6 +108,7 @@ export const Status = Schema.Struct({
     expandCalls: NonNegativeInt,
     expandHits: NonNegativeInt,
     shadowTokensUsed: NonNegativeInt,
+    modelDriftCount: NonNegativeInt.pipe(optional),
   }),
 }).annotate({ identifier: "SessionLcmState.Status" })
 export interface Status extends Schema.Schema.Type<typeof Status> {}

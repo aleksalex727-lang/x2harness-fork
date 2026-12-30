@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { SessionLcm } from "@opencode/core/session/lcm"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
 import { Agent } from "@opencode/core/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -220,8 +221,8 @@ describe("SessionLcm pure core", () => {
       assistant(6, [textPart("f".repeat(40))]),
     ]
     expect(SessionLcm.planTail(messages, 25)).toEqual({
-      tailStartIndex: 4,
-      tailMessageIds: [messageID(5), messageID(6)],
+      tailStartIndex: 2,
+      tailMessageIds: [messageID(3), messageID(4), messageID(5), messageID(6)],
     })
     expect(SessionLcm.planTail(messages, 40)).toEqual({
       tailStartIndex: 2,
@@ -595,7 +596,7 @@ describe("SessionLcm pure core", () => {
     expect(l2).not.toBe(l1)
 
     const small: SessionMessage.Info[] = [user(1, "question"), assistant(2, [textPart("answer")])]
-    expect(SessionLcm.overflowKeepTokens(small, 1000)).toBe(9)
+    expect(SessionLcm.overflowKeepTokens(small, 1000)).toBeCloseTo(8.085, 8)
     const big: SessionMessage.Info[] = [
       user(1, "a".repeat(4000)),
       assistant(2, [textPart("b".repeat(4000))]),
@@ -605,6 +606,142 @@ describe("SessionLcm pure core", () => {
       assistant(6, [textPart("f".repeat(40))]),
     ]
     expect(SessionLcm.overflowKeepTokens(big, 200)).toBe(100)
-    expect(SessionLcm.overflowKeepTokens(big, 5000)).toBe(25)
+    expect(SessionLcm.overflowKeepTokens(big, 5000)).toBeCloseTo(23.331, 8)
+  })
+})
+
+describe("SessionLcm context model and breakdown", () => {
+  const reasoningPart = (text: string): SessionMessage.AssistantReasoning =>
+    SessionMessage.AssistantReasoning.make({ type: "reasoning", text })
+
+  const assistantWithUsage = (
+    i: number,
+    content: SessionMessage.AssistantContent[],
+    tokens: { input: number; cacheRead: number; cacheWrite: number },
+  ): SessionMessage.Assistant =>
+    SessionMessage.Assistant.make({
+      id: messageID(i),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model,
+      content,
+      tokens: {
+        input: tokens.input,
+        output: 0,
+        reasoning: 0,
+        cache: { read: tokens.cacheRead, write: tokens.cacheWrite },
+      },
+      time: { created },
+    })
+
+  test("context weights: estimateTextTokensModel and estimateMessageTokensModel use 0.672/0.231 and full outgoing content", () => {
+    expect(SessionLcm.CONTEXT_WEIGHTS_VERSION).toBe("g0-v1")
+    expect(SessionLcm.estimateTextTokensModel("Привет")).toBeCloseTo(6 * 0.672, 10)
+    expect(SessionLcm.estimateTextTokensModel("hello")).toBeCloseTo(5 * 0.231, 10)
+    expect(SessionLcm.estimateTextTokensModel("")).toBe(0)
+
+    const shortTool = assistant(1, [toolPart("call_1", "bash", { command: "echo" }, "а".repeat(1_251))])
+    const longTool = assistant(1, [toolPart("call_1", "bash", { command: "echo" }, "а".repeat(2_000))])
+    expect(SessionLcm.estimateMessageTokensModel(longTool) - SessionLcm.estimateMessageTokensModel(shortTool)).toBeCloseTo(
+      (2_000 - 1_251) * 0.672,
+      8,
+    )
+    expect(SessionLcm.estimateMessageTokensModel(longTool)).toBeGreaterThan(
+      SessionLcm.estimateTextTokensModel(SessionRecentText.messageToText(longTool)),
+    )
+
+    const withoutReasoning = assistant(2, [textPart("answer")])
+    const withReasoning = assistant(2, [reasoningPart("б".repeat(1_000)), textPart("answer")])
+    expect(SessionLcm.estimateMessageTokensModel(withReasoning) - SessionLcm.estimateMessageTokensModel(withoutReasoning)).toBeCloseTo(
+      SessionLcm.estimateTextTokensModel(reasoningPart("б".repeat(1_000)).text) +
+        SessionLcm.estimateTextTokensModel("[Assistant reasoning]: \n"),
+      8,
+    )
+  })
+
+  test("context usage: lastContextTokensActual is null without usage and sums input plus cache read/write", () => {
+    expect(SessionLcm.lastContextTokensActual([user(1, "hello"), assistant(2, [textPart("answer")])])).toBeNull()
+    const messages: SessionMessage.Info[] = [
+      user(1, "hello"),
+      assistantWithUsage(2, [textPart("first")], { input: 100, cacheRead: 10, cacheWrite: 5 }),
+      user(3, "again"),
+      assistantWithUsage(4, [textPart("second")], { input: 200, cacheRead: 30, cacheWrite: 7 }),
+      user(5, "later"),
+    ]
+    expect(SessionLcm.lastContextTokensActual(messages)).toEqual({
+      input: 200,
+      cacheRead: 30,
+      cacheWrite: 7,
+      total: 237,
+    })
+  })
+
+  test("context breakdown: modelDrift flags relative error above 10 percent", () => {
+    const first = user(1, "Привет")
+    const tail = assistant(2, [textPart("Ответ на хвосте")])
+    const doc = document({ s1: node([first.id]) }, ["s1"], 2)
+    const exactModel = SessionLcm.contextBreakdown([first, tail], doc, 100, 1_000)
+    expect(exactModel.graph).toBeGreaterThan(0)
+    expect(exactModel.tail).toBeGreaterThan(0)
+    expect(exactModel.scaffold).toBe(1_000)
+    expect(exactModel.model).toBeCloseTo(1_000 + exactModel.graph + exactModel.tail, 8)
+    expect(exactModel.estimated).toBeGreaterThan(0)
+    expect(exactModel.weightsVersion).toBe("g0-v1")
+    expect(exactModel.actual).toBeNull()
+    expect(exactModel.modelDrift).toBe(false)
+
+    const withUsage = (input: number): SessionMessage.Info[] => [
+      first,
+      assistantWithUsage(2, [textPart("Ответ на хвосте")], { input, cacheRead: 0, cacheWrite: 0 }),
+    ]
+    const withinTolerance = SessionLcm.contextBreakdown(withUsage(Math.round(exactModel.model)), doc, 100, 1_000)
+    expect(withinTolerance.modelDrift).toBe(false)
+    const drifting = SessionLcm.contextBreakdown(withUsage(Math.round(exactModel.model / 2)), doc, 100, 1_000)
+    expect(drifting.actual).toBe(Math.round(exactModel.model / 2))
+    expect(drifting.modelDrift).toBe(true)
+  })
+
+  test("planTail budgets a long tool output in full model tokens rather than truncated messageToText", () => {
+    const longTool = assistant(4, [toolPart("call_ctx", "bash", { command: "cat" }, "а".repeat(4_000))])
+    const messages: SessionMessage.Info[] = [
+      user(1, "question one"),
+      assistant(2, [textPart("answer one")]),
+      user(3, "question two"),
+      longTool,
+      user(5, "question three"),
+      assistant(6, [textPart("answer three")]),
+    ]
+    expect(SessionRecentText.messageToText(longTool).length).toBeLessThan(4_000)
+    const planned = SessionLcm.planTail(messages, 500)
+    expect(planned.tailStartIndex).toBe(2)
+    expect(planned.tailMessageIds).toEqual([messageID(3), messageID(4), messageID(5), messageID(6)])
+    const tailModelTokens = messages
+      .slice(planned.tailStartIndex)
+      .reduce((sum, message) => sum + SessionLcm.estimateMessageTokensModel(message), 0)
+    expect(tailModelTokens).toBeGreaterThan(500)
+  })
+
+  test("property: 100 random texts give non-negative additive estimates per char and per message", () => {
+    const rand = mulberry32(20261230)
+    const alphabet = "абвгдеёжзиАБВГДЕЁЖЗИabcdefghij0123456789 !?{}[]😀"
+    for (let i = 0; i < 100; i++) {
+      const length = Math.floor(rand() * 300)
+      const a = Array.from({ length }, () => alphabet[Math.floor(rand() * alphabet.length)]!).join("")
+      const b = Array.from({ length: Math.floor(rand() * 300) }, () => alphabet[Math.floor(rand() * alphabet.length)]!).join("")
+      const estimateA = SessionLcm.estimateTextTokensModel(a)
+      const estimateB = SessionLcm.estimateTextTokensModel(b)
+      expect(estimateA).toBeGreaterThanOrEqual(0)
+      expect(estimateB).toBeGreaterThanOrEqual(0)
+      expect(SessionLcm.estimateTextTokensModel(a + b)).toBeCloseTo(estimateA + estimateB, 8)
+      const msgA = user(1, a)
+      const msgB = assistant(2, [textPart(b)])
+      expect(SessionLcm.estimateMessageTokensModel(msgA)).toBeGreaterThanOrEqual(0)
+      expect(SessionLcm.estimateMessageTokensModel(msgB)).toBeGreaterThanOrEqual(0)
+      const charSum = [...a].reduce(
+        (sum, value) => sum + (/[\u0400-\u04FF]/u.test(value) ? 0.672 : 0.231),
+        0,
+      )
+      expect(estimateA).toBeCloseTo(charSum, 8)
+    }
   })
 })

@@ -1508,3 +1508,58 @@ it.live("interrupted non-manual LCM compaction keeps lcm metadata and billed usa
     expect(events.some((e) => e.type === ENDED_TYPE)).toBe(false)
   }),
 )
+
+it.effect("context breakdown reports model, scaffold, graph, tail and actual usage for long tool output", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm()
+    const sessionID = Session.ID.make("ses_lcm_context_breakdown")
+    yield* insertSession(sessionID)
+    const first = textUser("Привет, первый вопрос " + "а".repeat(100))
+    const longTool = Schema.decodeUnknownSync(SessionMessage.Assistant)({
+      id: SessionMessage.ID.create(),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model: { id: "lcm-summary-model", providerID: "test" },
+      content: [
+        { type: "reasoning", text: "размышление " + "б".repeat(200) },
+        {
+          type: "tool",
+          id: "call_context",
+          name: "read",
+          state: {
+            status: "completed",
+            input: { path: "large.txt" },
+            content: [{ type: "text", text: "в".repeat(3_000) }],
+          },
+          time: { created: 0 },
+        },
+      ],
+      tokens: { input: 1_234, output: 0, reasoning: 0, cache: { read: 50, write: 10 } },
+      time: { created: 0, completed: 1 },
+    })
+    const tailUser = textUser("Последний вопрос в хвосте " + "г".repeat(100))
+    const messages = [first, longTool, tailUser]
+    yield* storeMessages(sessionID, messages)
+    const doc = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [{ messageIds: [first.id], summary: "Краткая сводка первого вопроса", tokens: 10, level: 1, degraded: false }],
+      SessionLcm.emptyControl(),
+    ).doc
+    expect((yield* SessionLcm.compareAndSetDocument(sessionID, undefined, doc)).ok).toBe(true)
+    yield* SessionLcm.writeControl(sessionID, { version: 1, mode: "active", maxNodeId: 1 })
+
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    const context = status.context!
+    expect(context.weightsVersion).toBe("g0-v1")
+    expect(context.scaffold).toBeGreaterThan(0)
+    expect(context.graph).toBeGreaterThan(0)
+    expect(context.tail).toBeGreaterThan(0)
+    expect(context.model).toBeCloseTo(context.scaffold + context.graph + context.tail, 6)
+    expect(context.actual).toBe(1_294)
+    expect(context.estimated).toBeGreaterThan(0)
+    expect(status.metrics.modelDriftCount).toBe(context.modelDrift ? 1 : 0)
+    expect(status.tokensEstimated).toBe(context.estimated)
+    expect(context.tail).toBeGreaterThan(SessionLcm.estimateTextTokensModel(SessionRecentText.messageToText(longTool)))
+  }),
+)

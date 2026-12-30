@@ -470,7 +470,7 @@ describe("SessionLcm degradation machine", () => {
       const sessionID = Session.ID.make("ses_lcm_long_slice")
       yield* insertSession(sessionID)
       const message = textUser("slice-ALPHA " + tokenText(60) + " slice-BETA")
-      const tail = textUser(tokenText(40))
+      const tail = textUser(tokenText(45))
       const messages = [message, tail]
       yield* storeMessages(sessionID, messages)
       const calls: Array<{ level: 1 | 2; prompt: string }> = []
@@ -502,7 +502,7 @@ describe("SessionLcm degradation machine", () => {
       const sessionID = Session.ID.make("ses_lcm_long_assistant_slice")
       yield* insertSession(sessionID)
       const message = textAssistant("slice-ALPHA " + tokenText(60) + " slice-BETA")
-      const tail = textUser(tokenText(40))
+      const tail = textUser(tokenText(45))
       const messages = [message, tail]
       yield* storeMessages(sessionID, messages)
       const summarize: SessionLcm.SummaryCall = () => Effect.succeed({ ok: false, reason: "error" })

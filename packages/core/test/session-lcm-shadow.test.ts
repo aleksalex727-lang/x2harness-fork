@@ -692,6 +692,7 @@ describe("buildMetricsReport", () => {
       medianCostRatio: 0,
       p95LatencyDeltaRatio: undefined,
       cacheHitDrop: undefined,
+      modelDriftCount: 0,
     })
   })
 
@@ -724,9 +725,13 @@ describe("buildMetricsReport", () => {
       "expandHitRate",
       "medianContextRatio",
       "medianCostRatio",
+      "modelDriftCount",
       "p95LatencyDeltaRatio",
       "sessions",
     ])
+    expect(SessionLcm.buildMetricsReport(entries.map((item) => ({ ...item, modelDrift: true }))).modelDriftCount).toBe(
+      entries.length,
+    )
   })
 
   test("detects slow tail relative to native baseline and zero denominators without NaN", () => {
