@@ -197,7 +197,7 @@ describe("ConfigCompaction engine/lcm normalization", () => {
     const normalized = ConfigNormalize.normalize({
       compaction: {
         engine: "lcm",
-        lcm: { chunkTokens: 8000, summarizeTimeoutMs: 5000 },
+        lcm: { chunkTokens: 8000, summarizeTimeoutMs: 24_000 },
         auto: false,
         keep: { tokens: 1000 },
         buffer: "20%",
@@ -210,7 +210,7 @@ describe("ConfigCompaction engine/lcm normalization", () => {
       keep: { tokens: 1000 },
       buffer: "20%",
       engine: "lcm",
-      lcm: { chunkTokens: 8000, summarizeTimeoutMs: 5000 },
+      lcm: { chunkTokens: 8000, summarizeTimeoutMs: 24_000 },
     })
     expect(normalized.diagnostics).toEqual([])
 
@@ -231,6 +231,35 @@ describe("ConfigCompaction engine/lcm normalization", () => {
       ["unsupported", ["compaction", "lcm", "unknown"]],
     ])
   })
+
+  test("normalize diagnoses summarizeTimeoutMs below 3 ms per chunkToken and keeps valid fields", () => {
+    const invalid = ConfigNormalize.normalize({
+      compaction: {
+        engine: "lcm",
+        lcm: { chunkTokens: 8000, summarizeTimeoutMs: 5000, summaryTokens: 900 },
+      },
+    })
+    expect(invalid.type).toBe("normalized")
+    if (invalid.type !== "normalized") return
+    expect(invalid.encoded.compaction).toEqual({
+      engine: "lcm",
+      lcm: { chunkTokens: 8000, summaryTokens: 900 },
+    })
+    expect(invalid.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["invalid", ["compaction", "lcm", "summarizeTimeoutMs"]],
+    ])
+
+    const valid = ConfigNormalize.normalize({
+      compaction: { engine: "lcm", lcm: { chunkTokens: 8000, summarizeTimeoutMs: 24_000 } },
+    })
+    expect(valid.type).toBe("normalized")
+    if (valid.type !== "normalized") return
+    expect(valid.encoded.compaction).toEqual({
+      engine: "lcm",
+      lcm: { chunkTokens: 8000, summarizeTimeoutMs: 24_000 },
+    })
+    expect(valid.diagnostics).toEqual([])
+  })
 })
 
 describe("SessionLcm.resolveConfig", () => {
@@ -248,7 +277,7 @@ describe("SessionLcm.resolveConfig", () => {
       condenseFanIn: 4,
       softRatio: 0.75,
       maxExpandChars: 8_000,
-      summarizeTimeoutMs: 30_000,
+      summarizeTimeoutMs: 90_000,
       shadowBudgetTokens: 50_000,
       headlessOnDegraded: "continue",
       degradedWindow: 20,
@@ -256,7 +285,7 @@ describe("SessionLcm.resolveConfig", () => {
       degradedStopConsecutive: 2,
       degradedWarnShare: 0.15,
       contextScaffoldTokens: 20_565,
-      maxBilledTokens: 1_350_000,
+      maxBilledTokens: 450_000,
       summaryConcurrency: 2,
       maxCompactionMs: 420_000,
       precompute: false,
@@ -267,14 +296,42 @@ describe("SessionLcm.resolveConfig", () => {
     expect("keepTokens" in resolved.config).toBe(false)
   })
 
-  test("D-035/Q26 defaults use 1_350_000 billed tokens and a 420_000 ms hard cap", () => {
-    expect(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens).toBe(1_350_000)
+  test("D-036/Q27 defaults use 450_000 billed tokens, 90_000 ms summary timeout and a 420_000 ms hard cap", () => {
+    expect(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens).toBe(450_000)
+    expect(SessionLcm.DEFAULT_SETTINGS.summarizeTimeoutMs).toBe(90_000)
     expect(SessionLcm.DEFAULT_SETTINGS.maxCompactionMs).toBe(420_000)
+    expect(SessionLcm.DEFAULT_SETTINGS.summaryConcurrency).toBe(2)
+    expect(SessionLcm.minSummaryTimeoutMs(30_000)).toBe(90_000)
+    expect(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS).toBe(4_096)
     const resolved = SessionLcm.resolveConfig(SessionLcm.DEFAULT_SETTINGS, undefined, undefined)
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
-    expect(resolved.config.maxBilledTokens).toBe(1_350_000)
+    expect(resolved.config.maxBilledTokens).toBe(450_000)
+    expect(resolved.config.summarizeTimeoutMs).toBe(90_000)
     expect(resolved.config.maxCompactionMs).toBe(420_000)
+  })
+
+  test("resolveConfig enforces summarizeTimeoutMs >= 3 ms per chunkToken", () => {
+    expect(SessionLcm.minSummaryTimeoutMs(1)).toBe(3)
+    const tooShort = {
+      ...SessionLcm.DEFAULT_SETTINGS,
+      engine: "lcm" as const,
+      chunkTokens: 40_000,
+      summarizeTimeoutMs: 90_000,
+    }
+    expect(SessionLcm.resolveConfig(tooShort, undefined, undefined)).toEqual({
+      ok: false,
+      error: "lcm-config-invalid",
+      option: "summarizeTimeoutMs",
+    })
+    expect(SessionLcm.resolveConfig(tooShort, "shadow", undefined)).toEqual({
+      ok: false,
+      error: "lcm-config-invalid",
+      option: "summarizeTimeoutMs",
+    })
+    expect(
+      SessionLcm.resolveConfig({ ...tooShort, chunkTokens: 30_000 }, undefined, undefined),
+    ).toMatchObject({ ok: true, engine: "lcm" })
   })
 
   test("env invalid falls back to native with warning and beats mode/config", () => {
@@ -462,7 +519,7 @@ describe("ConfigObservers.lcm", () => {
             condenseFanIn: 3,
             softRatio: 0.6,
             maxExpandChars: 12000,
-            summarizeTimeoutMs: 5000,
+            summarizeTimeoutMs: 24_000,
             shadowBudgetTokens: 1000,
             headlessOnDegraded: "fail",
             degradedWindow: 10,
@@ -494,7 +551,7 @@ describe("ConfigObservers.lcm", () => {
           condenseFanIn: 3,
           softRatio: 0.6,
           maxExpandChars: 12000,
-          summarizeTimeoutMs: 5000,
+          summarizeTimeoutMs: 24_000,
           shadowBudgetTokens: 1000,
           headlessOnDegraded: "fail",
           degradedWindow: 10,

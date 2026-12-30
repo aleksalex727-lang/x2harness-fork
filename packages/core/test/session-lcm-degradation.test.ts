@@ -443,7 +443,7 @@ describe("SessionLcm degradation machine", () => {
   it.live("escalates real summary timeout through L2 to L3", () =>
     Effect.gen(function* () {
       yield* resetFake()
-      const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, summarizeTimeoutMs: 5 })
+      const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, summarizeTimeoutMs: 390 })
       const sessionID = Session.ID.make("ses_lcm_real_timeout")
       yield* insertSession(sessionID)
       const messages = yield* seedMessages(sessionID, 3)
@@ -452,7 +452,7 @@ describe("SessionLcm degradation machine", () => {
         Effect.sync(() => {
           calls.push({ level: input.level, prompt: input.prompt })
         }).pipe(
-          Effect.andThen(Effect.sleep(Duration.millis(50))),
+          Effect.andThen(Effect.sleep(Duration.millis(500))),
           Effect.as<SessionLcm.SummaryOutcome>({ ok: true, text: "too slow" }),
         )
       const result = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 40, summarize })

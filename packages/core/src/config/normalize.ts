@@ -27,6 +27,7 @@ import { ConfigPluginV1 } from "../v1/config/plugin.js"
 import { ConfigProviderV1 } from "../v1/config/provider.js"
 import { ConfigMigrateV1 } from "../v1/config/migrate.js"
 import { PositiveInt } from "../schema.js"
+import { minSummaryTimeoutMs } from "../session/lcm.js"
 
 export interface Diagnostic {
   readonly kind: "conflict" | "invalid" | "removed" | "unsupported"
@@ -463,6 +464,14 @@ function normalizeCompaction(
         const decoded = decodeEncoded(schema, raw[key], ["compaction", "lcm", key], diagnostics)
         if (decoded !== undefined) lcm[key] = decoded
       })
+      if (
+        typeof lcm.chunkTokens === "number" &&
+        typeof lcm.summarizeTimeoutMs === "number" &&
+        lcm.summarizeTimeoutMs < minSummaryTimeoutMs(lcm.chunkTokens)
+      ) {
+        delete lcm.summarizeTimeoutMs
+        invalid(["compaction", "lcm", "summarizeTimeoutMs"], diagnostics)
+      }
       Object.keys(raw).forEach((key) => {
         if (!Object.hasOwn(ConfigCompaction.Lcm.fields, key))
           diagnostics.push({ kind: "unsupported", path: ["compaction", "lcm", key], message: "omitted unknown setting" })

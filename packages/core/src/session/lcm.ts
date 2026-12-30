@@ -58,7 +58,7 @@ export const DEFAULT_SETTINGS: Settings = {
   condenseFanIn: 4,
   softRatio: 0.75,
   maxExpandChars: 8_000,
-  summarizeTimeoutMs: 30_000,
+  summarizeTimeoutMs: 90_000,
   shadowBudgetTokens: 50_000,
   headlessOnDegraded: "continue",
   degradedWindow: 20,
@@ -66,7 +66,7 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedStopConsecutive: 2,
   degradedWarnShare: 0.15,
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
-  maxBilledTokens: 1_350_000,
+  maxBilledTokens: 450_000,
   summaryConcurrency: 2,
   maxCompactionMs: 420_000,
   precompute: false,
@@ -94,8 +94,14 @@ export const tailRuleFromSettings = (settings: Settings): TailTruncationRule => 
   reasoningMaxTokens: settings.tailReasoningMaxTokens,
 })
 
-/** Bounded retry policy for transient 429/5xx summary failures, inside the compaction deadline. */
+/** Bounded retry policy for transient 429/5xx summary failures per chunk, inside the compaction deadline. */
 export const MAX_SUMMARY_RETRIES = 2
+/** Upper bound on the completion budget of one summary call, bounding the fail-closed output reserve. */
+export const MAX_SUMMARY_OUTPUT_TOKENS = 4_096
+/** 30k chunkTokens / 30s base: every chunk needs at least 3 ms of summary timeout per chunk token. */
+export function minSummaryTimeoutMs(chunkTokens: number): number {
+  return chunkTokens * 3
+}
 export const SUMMARY_RETRY_BASE_MS = 250
 export const SUMMARY_RETRY_MAX_MS = 2_000
 /** Grace window for in-flight calls to report usage before forced cancellation. */
@@ -171,7 +177,8 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.condenseFanIn, 2)) return "condenseFanIn"
   if (!isShare(settings.softRatio, 0.1, 0.99)) return "softRatio"
   if (!isInt(settings.maxExpandChars, 1, 32_000)) return "maxExpandChars"
-  if (!isInt(settings.summarizeTimeoutMs, 1)) return "summarizeTimeoutMs"
+  if (!isInt(settings.summarizeTimeoutMs, 1) || settings.summarizeTimeoutMs < minSummaryTimeoutMs(settings.chunkTokens))
+    return "summarizeTimeoutMs"
   if (!isInt(settings.shadowBudgetTokens, 0)) return "shadowBudgetTokens"
   if (settings.headlessOnDegraded !== "continue" && settings.headlessOnDegraded !== "fail")
     return "headlessOnDegraded"
@@ -567,18 +574,18 @@ export const makeSummarizer = (
       }
     })
 
-  const attempt = (level: 1 | 2, messageIds: string[], text: string) =>
+  const attempt = (level: 1 | 2, messageIds: string[], text: string, retriesLeft: number) =>
     Effect.gen(function* () {
       for (let retry = 0; ; retry++) {
         const step = yield* once(level, messageIds, text)
-        if (step.outcome.ok || step.outcome.retryable !== true || retry >= MAX_SUMMARY_RETRIES)
-          return { ...step, budgetTime: false as const }
+        if (step.outcome.ok || step.outcome.retryable !== true || retry >= retriesLeft)
+          return { ...step, budgetTime: false as const, retriesUsed: retry }
         const remaining = deadline
           ? deadline.endsAt - (yield* Clock.currentTimeMillis)
           : Number.POSITIVE_INFINITY
         const delay = Math.min(SUMMARY_RETRY_BASE_MS * 2 ** retry, SUMMARY_RETRY_MAX_MS)
         // Backoff never sleeps past the shared deadline and never launches a retry after it.
-        if (remaining <= delay) return { ...step, budgetTime: deadline !== undefined }
+        if (remaining <= delay) return { ...step, budgetTime: deadline !== undefined, retriesUsed: retry }
         yield* Effect.sleep(Duration.millis(delay))
       }
     })
@@ -593,8 +600,11 @@ export const makeSummarizer = (
       let tokens = 0
       let reason: SessionLcmState.FailureReason = "model-error"
       let budgetTime = false
+      // L1 and L2 share one retry budget per chunk; L2 is a single escalation attempt.
+      let retriesLeft = MAX_SUMMARY_RETRIES
       for (const level of [1, 2] as const) {
-        const checked = yield* attempt(level, messageIds, text)
+        const checked = yield* attempt(level, messageIds, text, level === 1 ? retriesLeft : 0)
+        retriesLeft -= checked.retriesUsed
         tokens += checked.tokens
         if (checked.outcome.ok) return { summary: checked.outcome.text, level, degraded: false }
         reason = checked.outcome.reason
@@ -1331,7 +1341,8 @@ export const layer = Layer.effect(
             const runBudget = createBudget(
               resolved.config.maxBilledTokens,
               (prompt) =>
-                Math.ceil(estimateTextTokensModel(prompt)) + (input.maxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS),
+                Math.ceil(estimateTextTokensModel(prompt)) +
+                Math.min(input.maxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS, MAX_SUMMARY_OUTPUT_TOKENS),
               (snapshot) =>
                 lastCompaction.set(sessionID, {
                   billedTokensSpent: snapshot.billedTokensSpent,

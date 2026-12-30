@@ -1015,8 +1015,8 @@ it.effect("BUG-008: a reasoning model keeps its own budget while the visible sum
 it.live("summary timeout escalates L1 -> L2 -> L3 without duplicate usage", () =>
   Effect.gen(function* () {
     yield* resetFake()
-    yield* configureLcm({ chunkTokens: 130, summarizeTimeoutMs: 5 })
-    streamDelay = 80
+    yield* configureLcm({ chunkTokens: 130, summarizeTimeoutMs: 390 })
+    streamDelay = 500
     const sessionID = Session.ID.make("ses_lcm_timeout")
     const inputID = SessionMessage.ID.create()
     const session = yield* insertSession(sessionID)
@@ -2285,8 +2285,8 @@ it.live(
               .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
               .join("\n"),
           ),
-        ) + 32_000
-      expect(expected).toBeGreaterThan(30_000)
+        ) + SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS
+      expect(expected).toBeGreaterThan(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS)
       const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
       expect(failed.metadata).toMatchObject({
         reason: "interrupted",
@@ -2418,8 +2418,8 @@ it.live(
               .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
               .join("\n"),
           ),
-        ) + 32_000
-      expect(currentReserve).toBeGreaterThan(30_000)
+        ) + SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS
+      expect(currentReserve).toBeGreaterThan(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS)
       expect(currentReserve).not.toBe(45_000)
       const lateFailed = observed.events.filter((event) => event.type === SessionEvent.Compaction.Failed.type).at(-1)!
       expect(lateFailed.metadata).toMatchObject({
@@ -2502,10 +2502,10 @@ it.effect(
     }),
 )
 
-it.effect("Minor 1: missing model limit reserves the transport fallback 32000 instead of summaryTokens", () =>
+it.effect("Minor 1: missing model limit reserves the capped 4096 output budget", () =>
   Effect.gen(function* () {
     yield* resetFake()
-    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 5_000 })
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 4_000 })
     const sessionID = Session.ID.make("ses_lcm_no_limit_reserve")
     yield* insertSession(sessionID)
     const messages = [
@@ -2523,7 +2523,7 @@ it.effect("Minor 1: missing model limit reserves the transport fallback 32000 in
     const result = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 40, summarize })
     expect(calls).toBe(0)
     expect(result).toMatchObject({ status: "failed", reason: "budget-exceeded", attempts: 0, billedTokensSpent: 0 })
-    expect(result.error?.message).toContain("5000")
+    expect(result.error?.message).toContain("4000")
     const status = yield* lcm.status(sessionID, messages, 40)
     expect(status.metrics).toMatchObject({ attempts: 0, reason: "budget-exceeded" })
   }),
@@ -2775,7 +2775,7 @@ it.live("P1.2: retryable 429/5xx failures use bounded exponential backoff billed
   }),
 )
 
-it.live("P1.2: persistent rate limits stop after two retries per level", () =>
+it.live("P1.2: persistent rate limits stop after two retries per chunk across L1 and L2", () =>
   Effect.gen(function* () {
     yield* resetFake()
     const lcm = yield* configureLcm({
@@ -2811,9 +2811,9 @@ it.live("P1.2: persistent rate limits stop after two retries per level", () =>
       summarize,
       maxOutputTokens: 1_000,
     })
-    expect(calls).toBe(6)
-    expect(result.attempts).toBe(6)
-    expect(result.billedTokensSpent).toBe(630)
+    expect(calls).toBe(4)
+    expect(result.attempts).toBe(4)
+    expect(result.billedTokensSpent).toBe(420)
     expect(result.degradedCount).toBe(1)
   }),
   { timeout: 15_000 },
@@ -2909,7 +2909,7 @@ it.live("P1.2: maxCompactionMs stops with degraded/timeout, cancels in-flight, k
     expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
     const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
     const billed = failed.metadata!.billedTokensSpent as number
-    expect(billed).toBeGreaterThan(30_000)
+    expect(billed).toBeGreaterThan(SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS)
     expect(failed.metadata).toMatchObject({
       reason: "timeout",
       degraded: true,
@@ -3014,7 +3014,7 @@ for (const status of [429, 500] as const) {
         .at(-1)!
         .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("\n")
-      const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 32_000
+      const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096
       // Two failed attempts carry no usage (fail-closed reserve); the successful third bills provider fact 17.
       const billed = reserve * 2 + (10 + 2 + 1 + 4)
       const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
@@ -3083,7 +3083,7 @@ it.live("P1.2: transport AIError 401 is not retried (one attempt per level, no b
       .at(-1)!
       .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
       .join("\n")
-    const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 32_000
+    const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096
     // The failed 401 keeps its full reserve; the successful L2 call bills provider fact 17.
     const billed = reserve + (10 + 2 + 1 + 4)
     const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
@@ -3166,7 +3166,7 @@ it.effect("P2.1: L3 failure telemetry in status, nodes and compaction events car
 it.live("P2.1: empty, invalid and call timeout yield distinct closed-set reasons end-to-end", () =>
   Effect.gen(function* () {
     const slow = (): SessionLcm.SummaryCall => () =>
-      Effect.sleep(Duration.millis(90)).pipe(Effect.as<SessionLcm.SummaryOutcome>({ ok: true, text: "SECRET-SLOW" }))
+      Effect.sleep(Duration.millis(500)).pipe(Effect.as<SessionLcm.SummaryOutcome>({ ok: true, text: "SECRET-SLOW" }))
     const scenarios = [
       {
         name: "empty",
@@ -3183,7 +3183,7 @@ it.live("P2.1: empty, invalid and call timeout yield distinct closed-set reasons
       {
         name: "timeout",
         reason: "timeout",
-        settings: { summarizeTimeoutMs: 5 },
+        settings: { summarizeTimeoutMs: 390 },
         summarize: slow,
       },
     ] as const
@@ -3276,5 +3276,69 @@ it.effect("Slim summary requests carry no harness system scaffold or tools and s
       billedTokensSpent: requests.length * 17,
       attempts: requests.length,
     })
+  }),
+)
+
+it.live("D-036: summary requests cap maxTokens at 4096 under a 32k model output limit", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_output_cap")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " cap-1"),
+      textAssistant(tokenText(40) + " cap-2"),
+      textUser(tokenText(40) + " cap-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests[0]!.maxTokens).toBe(4_096)
+    expect(requests.every((request) => request.maxTokens! <= 4_096)).toBe(true)
+  }),
+)
+
+it.live("BUG-013: twelve usage-less timeouts cap phantom 65536 output at 4096 per reserve", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 10_000,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+    })
+    const sessionID = Session.ID.make("ses_lcm_bug013_reserve")
+    yield* insertSession(sessionID)
+    const messages = Array.from({ length: 6 }, (_, i) => textUser(tokenText(9_000) + ` timeout-${i}`))
+    yield* storeMessages(sessionID, messages)
+    const prompts: string[] = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.sync(() => {
+        prompts.push(input.prompt)
+        return { ok: false as const, reason: "timeout" as const }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 65_536,
+    })
+    expect(result.status).toBe("completed")
+    expect(result.attempts).toBe(12)
+    expect(result.degradedCount).toBe(6)
+    const expected = prompts.reduce(
+      (sum, prompt) => sum + Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 4_096,
+      0,
+    )
+    expect(result.billedTokensSpent).toBe(expected)
+    expect(result.billedTokensSpent).toBeLessThan(SessionLcm.DEFAULT_SETTINGS.maxBilledTokens)
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.roots.length).toBeGreaterThan(0)
+    expect(status.roots.every((root) => root.degraded)).toBe(true)
   }),
 )

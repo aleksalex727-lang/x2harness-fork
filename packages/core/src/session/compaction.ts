@@ -529,9 +529,8 @@ export const layer = Layer.effect(
         }
         return Effect.gen(function* () {
           const prepared = yield* prepareSummary(context, input.prompt, input.summaryTokens)
-          // `summaryTokens` bounds the visible summary (prompt and validateSummary), not the completion limit:
-          // a reasoning model spends part of maxTokens before any visible text, so the request keeps the
-          // output limit sized by the compaction transport (reasoning and summary output have separate budgets).
+          // `summaryTokens` bounds the visible summary; the completion limit is capped at 4096 to bound
+          // the fail-closed output reserve, while still leaving room for reasoning before visible text.
           const request: LLMRequest = prepared.request
           const reply = yield* lcmStream(context, request, prepared, attemptUsage)
           const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)
@@ -1197,10 +1196,13 @@ export const layer = Layer.effect(
           fetch: context.model.fetch,
         },
         cache: context.model.cache?.ttl === undefined ? undefined : { ttl: context.model.cache.ttl },
-        maxTokens: SessionModelRequest.outputLimit(context.model.limit, {
-          measured: summaryTokens,
-          estimated: 0,
-        }),
+        maxTokens: Math.min(
+          SessionLcm.MAX_SUMMARY_OUTPUT_TOKENS,
+          SessionModelRequest.outputLimit(context.model.limit, {
+            measured: summaryTokens,
+            estimated: 0,
+          }),
+        ),
         messages: [Message.user(prompt)],
       })
       return requests.provider(

@@ -26,12 +26,16 @@ const StopShare = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 
 const HeadlessOnDegraded = Schema.Literals(["continue", "fail"])
 
 export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
-  chunkTokens: PositiveInt.pipe(optional),
+  chunkTokens: PositiveInt.pipe(optional).annotate({
+    description: "Maximum tokens per LCM summary chunk (default: 30000).",
+  }),
   summaryTokens: PositiveInt.pipe(optional),
   condenseFanIn: FanIn.pipe(optional),
   softRatio: SoftRatio.pipe(optional),
   maxExpandChars: ExpandChars.pipe(optional),
-  summarizeTimeoutMs: PositiveInt.pipe(optional),
+  summarizeTimeoutMs: PositiveInt.pipe(optional).annotate({
+    description: "Timeout for one LCM summary call in milliseconds (default: 90000; at least 3 ms per chunkTokens).",
+  }),
   shadowBudgetTokens: NonNegativeInt.pipe(optional),
   headlessOnDegraded: HeadlessOnDegraded.pipe(optional),
   degradedWindow: PositiveInt.pipe(optional),
@@ -40,7 +44,7 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedWarnShare: StopShare.pipe(optional),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
   maxBilledTokens: PositiveInt.pipe(optional).annotate({
-    description: "Maximum billed tokens allowed for one LCM compaction (default: 1350000).",
+    description: "Maximum billed tokens allowed for one LCM compaction (default: 450000).",
   }),
   summaryConcurrency: PositiveInt.pipe(optional).annotate({
     description: "Maximum number of independent LCM summary calls running at once (default: 2).",
