@@ -124,7 +124,7 @@ export const Status = Schema.Struct({
     attempts: NonNegativeInt.pipe(optional).annotate({
       description: "Summary calls launched by the last LCM compaction.",
     }),
-    reason: Schema.Literals(["budget-exceeded"]).pipe(optional).annotate({
+    reason: Schema.Literals(["budget-exceeded", "interrupted"]).pipe(optional).annotate({
       description: "Why the last LCM compaction stopped, when it stopped before completing.",
     }),
   }),

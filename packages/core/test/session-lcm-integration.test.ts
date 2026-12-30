@@ -60,6 +60,8 @@ let streamDelay = 0
 let compactCalls = 0
 let summaryUsage: ((request: LLMRequest) => Record<string, number> | undefined) | undefined
 let summaryErrorWithUsage: ((request: LLMRequest) => boolean) | undefined
+let onSummaryStart: ((request: LLMRequest) => void) | undefined
+let summaryDoubleFinish = false
 
 const summaryModel = languageModel({
   id: "lcm-summary-model",
@@ -92,6 +94,7 @@ const defaultSummary = (request: LLMRequest) => {
 const fakeClient = TestAI.layer({
   stream: (request: LLMRequest) => {
     requests.push(request)
+    onSummaryStart?.(request)
     const failure = summaryFailure?.(request)
     if (failure) return Stream.fail(failure)
     // A reasoning model spends maxTokens before visible text: if the completion budget cannot hold both the
@@ -139,6 +142,21 @@ const fakeClient = TestAI.layer({
           reasoningTokens: 0,
         },
       }),
+      ...(summaryDoubleFinish
+        ? [
+            StreamEvent.finish({
+              reason: "stop",
+              usage: {
+                inputTokens: 38,
+                outputTokens: 11,
+                nonCachedInputTokens: 30,
+                cacheReadInputTokens: 4,
+                cacheWriteInputTokens: 6,
+                reasoningTokens: 3,
+              },
+            }),
+          ]
+        : []),
     )
     return streamDelay > 0
       ? Stream.fromEffect(Effect.sleep(streamDelay)).pipe(Stream.drain, Stream.concat(finish))
@@ -214,6 +232,8 @@ const resetFake = () =>
     compactCalls = 0
     summaryUsage = undefined
     summaryErrorWithUsage = undefined
+    onSummaryStart = undefined
+    summaryDoubleFinish = false
   })
 
 const configureLcm = (settings: Partial<SessionLcm.Settings> = {}) =>
@@ -2129,5 +2149,244 @@ it.effect("T3-M1: empty compaction aligns prefixRewrittenAtCompaction in status 
     expect(thirdEnded.metadata?.prefixRewrittenAtCompaction).toBe(false)
     expect((yield* SessionLcm.readDocument(sessionID)).doc.prefixRewrittenAtCompaction).toBe(false)
     expect((yield* lcm.status(sessionID, secondMessages, 10)).metrics.prefixRewrittenAtCompaction).toBe(false)
+  }),
+)
+
+it.effect(
+  "Important 1: reconciled history is in-memory until the single final CAS, so budget refusal writes nothing",
+  () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      const lcm = yield* configureLcm({ chunkTokens: 35, summaryTokens: 120, maxBilledTokens: 50_000 })
+      const sessionID = Session.ID.make("ses_lcm_reconcile_budget")
+      yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + " reconcile-1"),
+        textAssistant(tokenText(40) + " reconcile-2"),
+        textUser(tokenText(40) + " reconcile-3"),
+        textAssistant(tokenText(40) + " reconcile-4"),
+      ]
+      yield* storeMessages(sessionID, messages)
+      const okSummary: SessionLcm.SummaryCall = () =>
+        Effect.succeed({
+          ok: true as const,
+          text: "Reconcile summary",
+          usage: { input: 100, cacheRead: 20, cacheWrite: 10, output: 10, reasoning: 0 },
+        })
+      expect(yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 40, summarize: okSummary })).toMatchObject({
+        status: "completed",
+      })
+      const before = yield* SessionLcm.readDocument(sessionID)
+      const controlBefore = yield* SessionLcm.readControl(sessionID)
+      expect(before.doc.roots.length).toBeGreaterThan(1)
+
+      // Append an uncovered message, then distort the covered history suffix (as after a branch revert).
+      const appended = textUser(tokenText(40) + " reconcile-new")
+      yield* storeMessages(sessionID, [appended])
+      const db = (yield* Database.Service).db
+      yield* db.delete(SessionMessageTable).where(eq(SessionMessageTable.id, messages[1]!.id)).run().pipe(Effect.orDie)
+      const remaining = [messages[0]!, messages[2]!, messages[3]!, appended]
+
+      yield* lcm.transform((editor) => editor.configure({ maxBilledTokens: 500 }))
+      let calls = 0
+      const blocked: SessionLcm.SummaryCall = () =>
+        Effect.sync(() => {
+          calls++
+          return { ok: true as const, text: "should not run" }
+        })
+      const refused = yield* lcm.compact({
+        sessionID,
+        reason: "manual",
+        keepTokens: 40,
+        summarize: blocked,
+        maxOutputTokens: 1_000,
+      })
+      expect(calls).toBe(0)
+      expect(refused).toMatchObject({ status: "failed", reason: "budget-exceeded", attempts: 0 })
+      expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+      expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+
+      // With the cap restored, reconciliation and new leaves land in one CAS (rev + 1).
+      yield* lcm.transform((editor) => editor.configure({ maxBilledTokens: 175_000 }))
+      const success = yield* lcm.compact({
+        sessionID,
+        reason: "manual",
+        keepTokens: 40,
+        summarize: okSummary,
+        maxOutputTokens: 1_000,
+      })
+      expect(success.status).toBe("completed")
+      const after = yield* SessionLcm.readDocument(sessionID)
+      expect(after.doc.rev).toBe(before.doc.rev + 1)
+      const covered = after.doc.roots.flatMap((id) => after.doc.nodes[id]!.messageIds)
+      expect(covered).not.toContain(messages[1]!.id)
+      expect(covered).toContain(messages[0]!.id)
+      expect(remaining).toHaveLength(4)
+    }),
+)
+
+it.live(
+  "Important 2: interrupted compaction publishes fail-closed reserve in event and status without touching KV",
+  () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      yield* configureLcm({ chunkTokens: 35, summaryTokens: 120, maxBilledTokens: 175_000 })
+      streamDelay = 200
+      const sessionID = Session.ID.make("ses_lcm_interrupt_budget")
+      const session = yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + " interrupt-budget-1"),
+        textAssistant(tokenText(40) + " interrupt-budget-2"),
+        textUser(tokenText(40) + " interrupt-budget-3"),
+        textAssistant(tokenText(40) + " interrupt-budget-4"),
+      ]
+      yield* storeMessages(sessionID, messages)
+      const before = yield* SessionLcm.readDocument(sessionID)
+      const controlBefore = yield* SessionLcm.readControl(sessionID)
+      const started = yield* Deferred.make<void>()
+      onSummaryStart = () => {
+        Deferred.doneUnsafe(started, Effect.void)
+      }
+      const observed = yield* captureCompactionEvents()
+      yield* Effect.yieldNow
+      const fiber = yield* SessionCompaction.Service.use((compaction) =>
+        compaction
+          .compact({
+            reason: "auto",
+            context: loaded(session, messages),
+            estimate: { measured: 200_000, estimated: 200_000 },
+          })
+          .pipe(Effect.forkChild({ startImmediately: true })),
+      )
+      yield* Deferred.await(started).pipe(Effect.timeout("2 seconds"))
+      const exit = yield* Fiber.interrupt(fiber).pipe(Effect.exit)
+      if (Exit.isFailure(exit)) expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+      yield* Effect.sleep("20 millis")
+
+      const expected =
+        Math.ceil(
+          SessionLcm.estimateTextTokensModel(
+            requests[0]!.messages
+              .at(-1)!
+              .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+              .join("\n"),
+          ),
+        ) + 32_000
+      expect(expected).toBeGreaterThan(30_000)
+      const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
+      expect(failed.metadata).toMatchObject({
+        reason: "interrupted",
+        billedTokens: expected,
+        billedTokensSpent: expected,
+        attempts: 1,
+        lcm: { billedTokens: expected, attempts: 1, reason: "interrupted" },
+      })
+      const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, messages, 40))
+      expect(status.metrics).toMatchObject({
+        billedTokensSpent: expected,
+        attempts: 1,
+        reason: "interrupted",
+      })
+      expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+      expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+      expect(compactCalls).toBe(0)
+    }),
+)
+
+it.effect("Minor 1: missing model limit reserves the transport fallback 32000 instead of summaryTokens", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 5_000 })
+    const sessionID = Session.ID.make("ses_lcm_no_limit_reserve")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " limit-1"),
+      textAssistant(tokenText(40) + " limit-2"),
+      textUser(tokenText(40) + " limit-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    let calls = 0
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        calls++
+        return { ok: true as const, text: "should not run" }
+      })
+    const result = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 40, summarize })
+    expect(calls).toBe(0)
+    expect(result).toMatchObject({ status: "failed", reason: "budget-exceeded", attempts: 0, billedTokensSpent: 0 })
+    expect(result.error?.message).toContain("5000")
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.metrics).toMatchObject({ attempts: 0, reason: "budget-exceeded" })
+  }),
+)
+
+it.effect("Minor 2: skipped compaction preserves metrics of the last real compaction", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 50_000 })
+    const sessionID = Session.ID.make("ses_lcm_skip_metrics")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " skip-1"),
+      textAssistant(tokenText(40) + " skip-2"),
+      textUser(tokenText(40) + " skip-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.succeed({
+        ok: true as const,
+        text: "Skip metrics summary",
+        usage: { input: 100, cacheRead: 20, cacheWrite: 10, output: 30, reasoning: 5 },
+      })
+    const first = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 40, summarize, maxOutputTokens: 1_000 })
+    expect(first.billedTokensSpent).toBe(165)
+    expect(first.attempts).toBe(1)
+    const before = yield* lcm.status(sessionID, messages, 40)
+    expect(before.metrics).toMatchObject({ billedTokensSpent: 165, attempts: 1 })
+
+    yield* SessionLcm.writeControl(sessionID, { version: 1, mode: "manual", maxNodeId: 1 })
+    const skipped = yield* lcm.compact({ sessionID, reason: "auto", keepTokens: 40, summarize })
+    expect(skipped).toEqual({ status: "skipped", reason: "manual-only" })
+    const after = yield* lcm.status(sessionID, messages, 40)
+    expect(after.metrics).toMatchObject({ billedTokensSpent: 165, attempts: 1 })
+    expect(after.metrics.reason).toBeUndefined()
+  }),
+)
+
+it.effect("Minor 3: multiple finish events in one summary call are all billed", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 50_000 })
+    const sessionID = Session.ID.make("ses_lcm_multi_finish")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " multifinish-1"),
+      textAssistant(tokenText(40) + " multifinish-2"),
+      textUser(tokenText(40) + " multifinish-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    summaryDoubleFinish = true
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    const first = 10 + 2 + 1 + 4 + 0
+    const second = 30 + 4 + 6 + (11 - 3) + 3
+    expect(first + second).toBe(68)
+    const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({
+      billedTokens: first + second,
+      billedTokensSpent: first + second,
+      attempts: 1,
+      lcm: { billedTokens: first + second, attempts: 1 },
+    })
+    expect(ended.data.text).toBeDefined()
   }),
 )

@@ -81,7 +81,7 @@ const lcmDetails = (
   ...(result.prefixRewrittenAtCompaction !== undefined
     ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
     : {}),
-  ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" as const } : {}),
+  ...(result.reason === "budget-exceeded" || result.reason === "interrupted" ? { reason: result.reason } : {}),
 })
 
 /** A prompt's size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
@@ -450,7 +450,9 @@ export const layer = Layer.effect(
         billedTokens: result.billedTokensSpent ?? 0,
         billedTokensSpent: result.billedTokensSpent ?? 0,
         attempts: result.attempts ?? 0,
-        ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" as const } : {}),
+        ...(result.reason === "budget-exceeded" || result.reason === "interrupted"
+          ? { reason: result.reason }
+          : {}),
         ...(result.digest ? { digest: result.digest } : {}),
         ...(result.roots ? { roots: result.roots } : {}),
         ...(result.nodes ? { nodes: result.nodes } : {}),
@@ -505,15 +507,17 @@ export const layer = Layer.effect(
       (input) => {
         const attemptUsage: SessionUsage.Recorded[] = []
         const recorded = (): SessionLcm.SummaryUsage | undefined => {
-          const last = attemptUsage.at(-1)
-          if (!last) return undefined
-          return {
-            input: last.tokens.input,
-            cacheRead: last.tokens.cache.read,
-            cacheWrite: last.tokens.cache.write,
-            output: last.tokens.output,
-            reasoning: last.tokens.reasoning,
-          }
+          if (attemptUsage.length === 0) return undefined
+          return attemptUsage.reduce(
+            (sum, item) => ({
+              input: sum.input + item.tokens.input,
+              cacheRead: sum.cacheRead + item.tokens.cache.read,
+              cacheWrite: sum.cacheWrite + item.tokens.cache.write,
+              output: sum.output + item.tokens.output,
+              reasoning: sum.reasoning + item.tokens.reasoning,
+            }),
+            { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0 },
+          )
         }
         return Effect.gen(function* () {
           const message = SessionMessage.User.make({
@@ -1258,13 +1262,31 @@ export const layer = Layer.effect(
       compact: (trigger) =>
         compact(trigger).pipe(
           Effect.onInterrupt(() =>
-            trigger.reason === "manual"
-              ? Effect.void
-              : publish(
-                  trigger,
-                  { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } },
-                  lcmRunning.has(trigger.context.session.id) ? { lcm: lcmDetails({}) } : undefined,
-                ),
+            Effect.gen(function* () {
+              const sessionID = trigger.context.session.id
+              if (trigger.reason === "manual" || !lcmRunning.has(sessionID)) return
+              const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+              const snapshot = lcm ? yield* lcm.lastCompactionMetrics(sessionID) : undefined
+              const reason = snapshot?.reason ?? "interrupted"
+              const metadata = snapshot
+                ? {
+                    lcm: lcmDetails({
+                      billedTokensSpent: snapshot.billedTokensSpent,
+                      attempts: snapshot.attempts,
+                      reason,
+                    }),
+                    billedTokens: snapshot.billedTokensSpent,
+                    billedTokensSpent: snapshot.billedTokensSpent,
+                    attempts: snapshot.attempts,
+                    reason,
+                  }
+                : { lcm: lcmDetails({}) }
+              yield* publish(
+                trigger,
+                { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } },
+                metadata,
+              )
+            }),
           ),
           Effect.ensuring(
             Effect.sync(() => {

@@ -498,7 +498,7 @@ describe("SessionLcm degradation machine", () => {
   it.effect("long assistant message slices keep the assistant role in the L3 summary", () =>
     Effect.gen(function* () {
       yield* resetFake()
-      const lcm = yield* configureLcm({ chunkTokens: 25, summaryTokens: 120 })
+      const lcm = yield* configureLcm({ chunkTokens: 25, summaryTokens: 120, maxBilledTokens: 500_000 })
       const sessionID = Session.ID.make("ses_lcm_long_assistant_slice")
       yield* insertSession(sessionID)
       const message = textAssistant("slice-ALPHA " + tokenText(60) + " slice-BETA")

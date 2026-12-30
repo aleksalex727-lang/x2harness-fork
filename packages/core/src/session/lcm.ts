@@ -174,8 +174,21 @@ export type BudgetSnapshot = {
   readonly exceeded: boolean
 }
 
+/** Transport output limit when the model's catalog limit is unknown, matching SessionModelRequest's fallback. */
+export const FALLBACK_MAX_OUTPUT_TOKENS = 32_000
+
+export type CompactionBudgetSnapshot = {
+  readonly billedTokensSpent: number
+  readonly attempts: number
+  readonly reason?: "budget-exceeded" | "interrupted"
+}
+
 /** One compaction's billed-token budget: reserve before each call, replace with usage fact on response. */
-export const createBudget = (limit: number, estimateReserve: (prompt: string) => number) => {
+export const createBudget = (
+  limit: number,
+  estimateReserve: (prompt: string) => number,
+  onChange?: (snapshot: BudgetSnapshot) => void,
+) => {
   let spentActual = 0
   let reservedInFlight = 0
   let attempts = 0
@@ -195,6 +208,7 @@ export const createBudget = (limit: number, estimateReserve: (prompt: string) =>
     }
     attempts++
     reservedInFlight += needed
+    onChange?.(snapshot())
     return needed
   }
   const settle = (reserved: number, usage?: SummaryUsage) => {
@@ -202,6 +216,7 @@ export const createBudget = (limit: number, estimateReserve: (prompt: string) =>
     // Without provider usage the full reserve stays billed (fail-closed), never zero.
     spentActual += usage === undefined ? reserved : billedSummaryTokens(usage)
     if (spentActual + reservedInFlight > limit) exceeded = true
+    onChange?.(snapshot())
   }
   const wrap =
     (call: SummaryCall): SummaryCall =>
@@ -269,6 +284,7 @@ export type CompactResult = {
     | "conflict"
     | "degraded"
     | "budget-exceeded"
+    | "interrupted"
     | Extract<SummaryOutcome, { ok: false }>["reason"]
   readonly error?: SessionError.Error
   readonly degradedStop?: boolean
@@ -614,6 +630,7 @@ export type ExpandOutput = typeof ExpandOutput.Type
 
 export interface Interface extends State.Transformable<Editor> {
   readonly resolve: (sessionID?: Session.ID) => Effect.Effect<ResolvedConfig>
+  readonly lastCompactionMetrics: (sessionID: Session.ID) => Effect.Effect<CompactionBudgetSnapshot | undefined>
   readonly status: (sessionID: Session.ID, messages?: ReadonlyArray<SessionMessage.Info>, keepTokens?: number) => Effect.Effect<SessionLcmState.Status>
   readonly reset: (sessionID: Session.ID) => Effect.Effect<void>
   readonly render: (
@@ -907,10 +924,7 @@ export const layer = Layer.effect(
     })
     const active = new Map<string, Deferred.Deferred<void>>()
     const expandMetrics = new Map<string, { calls: number; hits: number }>()
-    const lastCompaction = new Map<
-      string,
-      { readonly billedTokensSpent: number; readonly attempts: number; readonly reason?: "budget-exceeded" }
-    >()
+    const lastCompaction = new Map<string, CompactionBudgetSnapshot>()
     const layerScope = yield* Scope.Scope
 
     const isHeadless = (sessionID: Session.ID) =>
@@ -1006,12 +1020,16 @@ export const layer = Layer.effect(
         Effect.suspend((): Effect.Effect<CompactResult> => {
           let budget: ReturnType<typeof createBudget> | undefined
           const record = (result: CompactResult): CompactResult => {
-            const spent = budget?.snapshot()
-            lastCompaction.set(input.sessionID, {
-              billedTokensSpent: spent?.billedTokensSpent ?? 0,
-              attempts: spent?.attempts ?? 0,
-              ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" } : {}),
-            })
+            if (result.status !== "skipped") {
+              const spent = budget?.snapshot()
+              lastCompaction.set(input.sessionID, {
+                billedTokensSpent: spent?.billedTokensSpent ?? 0,
+                attempts: spent?.attempts ?? 0,
+                ...(result.reason === "budget-exceeded" || result.reason === "interrupted"
+                  ? { reason: result.reason }
+                  : {}),
+              })
+            }
             return result
           }
           return Effect.gen(function* () {
@@ -1031,7 +1049,13 @@ export const layer = Layer.effect(
             const runBudget = createBudget(
               resolved.config.maxBilledTokens,
               (prompt) =>
-                Math.ceil(estimateTextTokensModel(prompt)) + (input.maxOutputTokens ?? resolved.config.summaryTokens),
+                Math.ceil(estimateTextTokensModel(prompt)) + (input.maxOutputTokens ?? FALLBACK_MAX_OUTPUT_TOKENS),
+              (snapshot) =>
+                lastCompaction.set(sessionID, {
+                  billedTokensSpent: snapshot.billedTokensSpent,
+                  attempts: snapshot.attempts,
+                  ...(snapshot.exceeded ? { reason: "budget-exceeded" as const } : {}),
+                }),
             )
             budget = runBudget
             const summarizeUnit = makeSummarizer(runBudget.wrap(input.summarize), resolved.config)
@@ -1067,13 +1091,10 @@ export const layer = Layer.effect(
               }
             }
 
-            const reconciled = reconcileHistory(doc, messages)
-            let working = reconciled.doc
-            if (reconciled.removed.length > 0) {
-              const saved = yield* provideDb(compareAndSetDocument(sessionID, doc.rev, working))
-              if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, doc.nodes)
-              working = saved.doc
-            }
+            // Reconciliation stays in memory until the single CAS: a budget refusal must never mutate KV.
+            const working = reconcileHistory(doc, messages).doc
+            const commit = (next: SessionLcmState.Document) =>
+              provideDb(compareAndSetDocument(sessionID, doc.rev === 0 ? undefined : doc.rev, next))
             const control = yield* provideDb(readControl(sessionID))
             const { chunks } = planLeaves(
               messages,
@@ -1083,18 +1104,13 @@ export const layer = Layer.effect(
               resolved.config.chunkTokens,
             )
             if (chunks.length === 0) {
-              if (working.roots.length === 0)
-                return { status: "skipped" as const, reason: "nothing-to-compact" as const }
               // An empty compaction closes the epoch: align the durable snapshot with the event.
-              if (working.prefixRewrittenAtCompaction === true) {
-                const cleared = yield* provideDb(
-                  compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, {
-                    ...working,
-                    prefixRewrittenAtCompaction: false,
-                  }),
-                )
+              if (working.prefixRewrittenAtCompaction === true || working.rev !== doc.rev) {
+                const cleared = yield* commit({ ...working, prefixRewrittenAtCompaction: false })
                 if (!cleared.ok) return summary({ status: "failed", reason: "conflict" }, doc.nodes)
               }
+              if (working.roots.length === 0)
+                return { status: "skipped" as const, reason: "nothing-to-compact" as const }
               return summary({ status: "completed" as const, prefixRewrittenAtCompaction: false })
             }
 
@@ -1104,9 +1120,7 @@ export const layer = Layer.effect(
               const applied = applyLeafNodes(working, leaves, control)
               // Condensation is allowed only at the compaction epoch boundary, before CAS.
               const condensed = yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
-              const saved = yield* provideDb(
-                compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, condensed.doc),
-              )
+              const saved = yield* commit(condensed.doc)
               return { condensed, saved }
             }).pipe(Effect.catchTag("BudgetExceeded", (cause) => Effect.succeed(budgetFailure(cause))))
             if ("status" in built) return built
@@ -1197,7 +1211,16 @@ export const layer = Layer.effect(
               { status: "completed" as const, degradedStop: true, mode: "manual" as const, ...pass },
               saved.doc.nodes,
             )
-          }).pipe(Effect.map(record))
+          }).pipe(
+            Effect.onInterrupt(() =>
+              Effect.sync(() => {
+                const last = lastCompaction.get(input.sessionID)
+                if (last && (last.billedTokensSpent > 0 || last.attempts > 0))
+                  lastCompaction.set(input.sessionID, { ...last, reason: "interrupted" })
+              }),
+            ),
+            Effect.map(record),
+          )
         }),
       )
 
@@ -1441,6 +1464,7 @@ export const layer = Layer.effect(
       transform: state.transform,
       reload: state.reload,
       resolve,
+      lastCompactionMetrics: (sessionID) => Effect.sync(() => lastCompaction.get(sessionID)),
       status,
       reset,
       render,
