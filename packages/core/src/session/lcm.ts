@@ -1204,7 +1204,7 @@ export const layer = Layer.effect(
     const publishDegradedWarning = (sessionID: Session.ID, decision: ReturnType<typeof degradedDecision>, warnShare: number) =>
       Effect.gen(function* () {
         const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
-        if (!bus) return
+        if (!bus) return false
         const share = decision.windowSize === 0 ? 0 : decision.degradedCount / decision.windowSize
         const metadata = {
           degradedWarning: true,
@@ -1214,8 +1214,9 @@ export const layer = Layer.effect(
           warnShare,
           warnSeq: decision.warnSeq,
         }
-        yield* bus
-          .publish(
+        // Cursor advances only after a successful commit, so bus failures stay retryable.
+        const published = yield* Effect.exit(
+          bus.publish(
             SessionEvent.Synthetic,
             {
               sessionID,
@@ -1223,8 +1224,9 @@ export const layer = Layer.effect(
               description: "LCM degraded warning",
             },
             { metadata: { lcm: metadata, ...metadata } },
-          )
-          .pipe(Effect.ignore)
+          ),
+        )
+        return Exit.isSuccess(published)
       })
 
     const resolve = (sessionID?: Session.ID) =>
@@ -1426,9 +1428,12 @@ export const layer = Layer.effect(
             const controlAfter = yield* provideDb(readControl(sessionID))
             const decision = degradedDecision(saved.doc, controlAfter, resolved.config)
             if (!decision.stop) {
-              if (decision.warning && decision.warnSeq !== undefined) {
+              if (
+                decision.warning &&
+                decision.warnSeq !== undefined &&
+                (yield* publishDegradedWarning(sessionID, decision, resolved.config.degradedWarnShare))
+              ) {
                 yield* provideDb(writeControl(sessionID, { ...controlAfter, degradedWarnSeq: decision.warnSeq }))
-                yield* publishDegradedWarning(sessionID, decision, resolved.config.degradedWarnShare)
               }
               return summary({ status: "completed", ...pass }, saved.doc.nodes)
             }

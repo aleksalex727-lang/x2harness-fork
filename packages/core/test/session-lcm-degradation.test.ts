@@ -621,6 +621,63 @@ describe("SessionLcm degradation machine", () => {
     }),
   )
 
+  it.effect("does not advance warnSeq when warning event publish fails, so a later compaction can retry", () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      const lcm = yield* configureLcm({
+        chunkTokens: 130,
+        summaryTokens: 120,
+        condenseFanIn: 25,
+        headlessOnDegraded: "fail",
+      })
+      const sessionID = Session.ID.make("ses_lcm_degraded_warn_bus_failure")
+      yield* insertSession(sessionID, { metadata: { codemodeAgent: { childID: sessionID, structured: false, kind: "worker" } } })
+      const messages = yield* seedMessages(sessionID, 21, 40)
+      const seeded: Record<string, SessionLcmState.Node> = {}
+      for (let i = 1; i <= 19; i++) {
+        seeded[`s${i}`] = {
+          kind: "leaf",
+          messageIds: [messages[i - 1]!.id],
+          childIds: [],
+          summary: `seeded ${i}`,
+          tokens: 10,
+          level: i === 5 || i === 7 ? (3 as const) : (1 as const),
+          degraded: i === 5 || i === 7,
+          createdAt: 0,
+        }
+      }
+      yield* SessionLcm.compareAndSetDocument(sessionID, undefined, {
+        version: 1,
+        rev: 1,
+        nextId: 20,
+        nodes: seeded,
+        roots: Object.keys(seeded),
+      })
+      const bus = yield* Bus.Service
+      const events = yield* captureCompactionEvents()
+      const failWarning = yield* bus.project(SessionEvent.Synthetic, (event) =>
+        event.metadata?.degradedWarning === true ? Effect.die("bus-warning-down") : Effect.void,
+      )
+      const summarize = scripted(
+        [
+          { ok: false, reason: "empty" },
+          { ok: false, reason: "error" },
+        ],
+        [],
+      )
+      const failed = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 1, summarize })
+      expect(failed.status).toBe("completed")
+      expect(failed.degradedCount).toBe(3)
+      expect((yield* SessionLcm.readControl(sessionID)).degradedWarnSeq).toBeUndefined()
+      expect(events.filter((event) => event.metadata?.degradedWarning === true)).toHaveLength(0)
+      yield* failWarning
+      yield* storeMessages(sessionID, [textUser(tokenText(40) + " RETRY-BODY")])
+      yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 1, summarize })
+      expect(events.filter((event) => event.metadata?.degradedWarning === true)).toHaveLength(1)
+      expect((yield* SessionLcm.readControl(sessionID)).degradedWarnSeq).toBe(21)
+    }),
+  )
+
   it.effect("condensedMeta derives level and degraded from children", () => {
     expect(SessionLcm.condensedMeta([{ level: 1, degraded: false }, { level: 2, degraded: false }])).toEqual({
       level: 3,
