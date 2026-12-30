@@ -184,6 +184,7 @@ describe("ConfigCompaction engine/lcm normalization", () => {
       degradedWindow: 10,
       degradedStopShare: 0.3,
       degradedStopConsecutive: 3,
+      degradedWarnShare: 0.18,
     }
     expect(Schema.decodeUnknownSync(ConfigCompaction.Lcm)(full)).toEqual(full)
     expect(Schema.decodeUnknownSync(ConfigCompaction.Info)({ engine: "shadow", lcm: full })).toEqual({
@@ -253,6 +254,7 @@ describe("SessionLcm.resolveConfig", () => {
       degradedWindow: 20,
       degradedStopShare: 0.25,
       degradedStopConsecutive: 2,
+      degradedWarnShare: 0.15,
       contextScaffoldTokens: 20_565,
       maxBilledTokens: 175_000,
       summaryConcurrency: 2,
@@ -316,6 +318,8 @@ describe("SessionLcm.resolveConfig", () => {
       ["degradedWindow", 0],
       ["degradedStopShare", 2],
       ["degradedStopConsecutive", 0],
+      ["degradedWarnShare", 2],
+      ["degradedWarnShare", -0.1],
       ["contextScaffoldTokens", -1],
       ["maxBilledTokens", 0],
       ["maxBilledTokens", -1],
@@ -365,6 +369,7 @@ describe("SessionLcm.resolveConfig properties", () => {
       "degradedWindow",
       "degradedStopShare",
       "degradedStopConsecutive",
+      "degradedWarnShare",
       "maxBilledTokens",
       "summaryConcurrency",
       "maxCompactionMs",
@@ -440,6 +445,7 @@ describe("ConfigObservers.lcm", () => {
             degradedWindow: 10,
             degradedStopShare: 0.3,
             degradedStopConsecutive: 3,
+            degradedWarnShare: 0.18,
             contextScaffoldTokens: 12_000,
             maxBilledTokens: 90_000,
             summaryConcurrency: 4,
@@ -468,6 +474,7 @@ describe("ConfigObservers.lcm", () => {
           degradedWindow: 10,
           degradedStopShare: 0.3,
           degradedStopConsecutive: 3,
+          degradedWarnShare: 0.18,
           contextScaffoldTokens: 12_000,
           maxBilledTokens: 90_000,
           summaryConcurrency: 4,

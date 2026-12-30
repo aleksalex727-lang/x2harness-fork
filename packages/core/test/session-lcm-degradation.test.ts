@@ -10,6 +10,7 @@ import {
   type LLMRequest,
 } from "@opencode/ai/effect"
 import { Automation } from "@opencode/schema/automation"
+import { SessionLcmState } from "@opencode/schema/session-lcm"
 import type { SessionMetadata } from "@opencode/schema/session-metadata"
 import { Form } from "@opencode/core/form"
 import { Money } from "@opencode/schema/money"
@@ -554,6 +555,71 @@ describe("SessionLcm degradation machine", () => {
     ).toBe(false)
     return Effect.void
   })
+
+  it.effect("warns once with counts/share/threshold at 15% without tripping stop or headless", () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      const lcm = yield* configureLcm({
+        chunkTokens: 130,
+        summaryTokens: 120,
+        condenseFanIn: 25,
+        headlessOnDegraded: "fail",
+      })
+      const sessionID = Session.ID.make("ses_lcm_degraded_warn")
+      yield* insertSession(sessionID, { metadata: { codemodeAgent: { childID: sessionID, structured: false, kind: "worker" } } })
+      const messages = yield* seedMessages(sessionID, 21, 40)
+      const seeded: Record<string, SessionLcmState.Node> = {}
+      for (let i = 1; i <= 19; i++) {
+        seeded[`s${i}`] = {
+          kind: "leaf",
+          messageIds: [messages[i - 1]!.id],
+          childIds: [],
+          summary: `seeded ${i}`,
+          tokens: 10,
+          level: i === 5 || i === 7 ? (3 as const) : (1 as const),
+          degraded: i === 5 || i === 7,
+          createdAt: 0,
+        }
+      }
+      yield* SessionLcm.compareAndSetDocument(sessionID, undefined, {
+        version: 1,
+        rev: 1,
+        nextId: 20,
+        nodes: seeded,
+        roots: Object.keys(seeded),
+      })
+      const events = yield* captureCompactionEvents()
+      const summarize = scripted(
+        [
+          { ok: false, reason: "empty" },
+          { ok: false, reason: "error" },
+        ],
+        [],
+      )
+      const outcome = yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 1, summarize })
+      expect(outcome.status).toBe("completed")
+      expect(outcome.degradedCount).toBe(3)
+      const warnings = events.filter((event) => event.metadata?.degradedWarning === true)
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]?.metadata).toMatchObject({
+        degradedWarning: true,
+        degradedCount: 3,
+        windowSize: 20,
+        share: 0.15,
+        warnShare: 0.15,
+        warnSeq: 20,
+      })
+      expect((yield* SessionLcm.readControl(sessionID)).degradedWarnSeq).toBe(20)
+      const status = yield* lcm.status(sessionID, messages, 1)
+      expect(status.degraded).toMatchObject({ total: 3, window: 20, share: 0.15, stop: false, warning: true })
+      yield* lcm.compact({ sessionID, reason: "manual", keepTokens: 1, summarize })
+      expect(events.filter((event) => event.metadata?.degradedWarning === true).map((event) => event.metadata?.warnSeq)).toEqual([
+        20,
+        21,
+      ])
+      expect((yield* SessionLcm.readControl(sessionID)).degradedWarnSeq).toBe(21)
+    }),
+  )
 
   it.effect("condensedMeta derives level and degraded from children", () => {
     expect(SessionLcm.condensedMeta([{ level: 1, degraded: false }, { level: 2, degraded: false }])).toEqual({

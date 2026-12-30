@@ -92,6 +92,7 @@ export const Control = Schema.Struct({
   version: Version,
   mode: Mode.pipe(optional),
   degradedAckSeq: NonNegativeInt.pipe(optional),
+  degradedWarnSeq: NonNegativeInt.pipe(optional),
   maxNodeId: NonNegativeInt,
   shadowTokensUsed: NonNegativeInt.pipe(optional),
 }).annotate({ identifier: "SessionLcmState.Control" })
@@ -130,6 +131,7 @@ export const Status = Schema.Struct({
     share: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
     consecutive: NonNegativeInt,
     stop: Schema.Boolean,
+    warning: Schema.Boolean.pipe(optional),
   }),
   metrics: Schema.Struct({
     compactions: NonNegativeInt,

@@ -115,6 +115,9 @@ export const lcm = observer({
           ...(compaction.lcm?.degradedStopConsecutive === undefined
             ? {}
             : { degradedStopConsecutive: compaction.lcm.degradedStopConsecutive }),
+          ...(compaction.lcm?.degradedWarnShare === undefined
+            ? {}
+            : { degradedWarnShare: compaction.lcm.degradedWarnShare }),
           ...(compaction.lcm?.contextScaffoldTokens === undefined
             ? {}
             : { contextScaffoldTokens: compaction.lcm.contextScaffoldTokens }),

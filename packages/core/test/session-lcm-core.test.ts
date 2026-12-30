@@ -490,6 +490,77 @@ describe("SessionLcm pure core", () => {
     ).toMatchObject({ stop: false, windowSize: 2, degradedCount: 1 })
   })
 
+  test("degradedDecision warns at >=15% share with min denominator 4 and dedups via warnSeq", () => {
+    const cfg = {
+      degradedWindow: 20,
+      degradedStopShare: 0.25,
+      degradedStopConsecutive: 2,
+      degradedWarnShare: 0.15,
+    }
+    const flagsDoc = (flags: boolean[]) => {
+      const nodes: Record<string, SessionLcmState.Node> = {}
+      const roots: string[] = []
+      flags.forEach((degraded, i) => {
+        const id = `s${i + 1}`
+        nodes[id] = node([messageID(i + 1)], { degraded })
+        roots.push(id)
+      })
+      return document(nodes, roots, flags.length + 1)
+    }
+    const mixed = (total: number, degradedCount: number) =>
+      flagsDoc(Array.from({ length: total }, (_, i) => i < degradedCount * 2 && i % 2 === 0))
+
+    expect(SessionLcm.degradedDecision(mixed(20, 3), control(), cfg)).toMatchObject({
+      stop: false,
+      warning: true,
+      windowSize: 20,
+      degradedCount: 3,
+    })
+    expect(SessionLcm.degradedDecision(mixed(10, 2), control(), cfg)).toMatchObject({
+      stop: false,
+      warning: true,
+      windowSize: 10,
+      degradedCount: 2,
+    })
+    expect(SessionLcm.degradedDecision(mixed(17, 4), control(), cfg)).toMatchObject({
+      stop: false,
+      warning: true,
+      windowSize: 17,
+      degradedCount: 4,
+    })
+    expect(
+      SessionLcm.degradedDecision(flagsDoc([true, false, true]), control(), { ...cfg, degradedStopConsecutive: 5 }),
+    ).toMatchObject({
+      stop: false,
+      warning: false,
+      windowSize: 3,
+      degradedCount: 2,
+    })
+    expect(SessionLcm.degradedDecision(flagsDoc([true, true, false, false]), control(), cfg)).toMatchObject({
+      stop: true,
+      warning: false,
+    })
+    expect(SessionLcm.degradedDecision(flagsDoc([true, false, true, false, true, false]), control(), cfg)).toMatchObject({
+      stop: true,
+      share: true,
+      warning: false,
+    })
+    expect(SessionLcm.degradedDecision(mixed(20, 3), control(), { ...cfg, degradedWarnShare: 0.2 })).toMatchObject({
+      stop: false,
+      warning: false,
+    })
+    const acked = control({ degradedWarnSeq: 20, maxNodeId: 20 })
+    expect(SessionLcm.degradedDecision(mixed(20, 3), acked, cfg)).toMatchObject({ warning: false })
+    expect(SessionLcm.degradedDecision(mixed(20, 3), control({ degradedAckSeq: 20, maxNodeId: 20 }), cfg)).toMatchObject({
+      windowSize: 0,
+      warning: false,
+    })
+    const nextDoc = flagsDoc(Array.from({ length: 21 }, (_, i) => i >= 2 && i <= 6 && i % 2 === 0))
+    expect(
+      SessionLcm.degradedDecision(nextDoc, control({ degradedWarnSeq: 20, maxNodeId: 20 }), cfg),
+    ).toMatchObject({ stop: false, warning: true, windowSize: 20, degradedCount: 3 })
+  })
+
   test("renderContext renders stable block, degraded marker, hint and untouched tail", () => {
     const messages: SessionMessage.Info[] = [
       user(1, "First unique body alpha"),

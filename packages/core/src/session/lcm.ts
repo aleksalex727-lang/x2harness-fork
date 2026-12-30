@@ -36,6 +36,7 @@ export type Settings = {
   degradedWindow: number
   degradedStopShare: number
   degradedStopConsecutive: number
+  degradedWarnShare: number
   contextScaffoldTokens: number
   maxBilledTokens: number
   summaryConcurrency: number
@@ -60,6 +61,7 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedWindow: 20,
   degradedStopShare: 0.25,
   degradedStopConsecutive: 2,
+  degradedWarnShare: 0.15,
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
   maxBilledTokens: 175_000,
   summaryConcurrency: 2,
@@ -151,6 +153,7 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.degradedWindow, 1)) return "degradedWindow"
   if (!isShare(settings.degradedStopShare, 0, 1)) return "degradedStopShare"
   if (!isInt(settings.degradedStopConsecutive, 1)) return "degradedStopConsecutive"
+  if (!isShare(settings.degradedWarnShare, 0, 1)) return "degradedWarnShare"
   if (!isInt(settings.contextScaffoldTokens, 0)) return "contextScaffoldTokens"
   if (!isInt(settings.maxBilledTokens, 1)) return "maxBilledTokens"
   if (!isInt(settings.summaryConcurrency, 1)) return "summaryConcurrency"
@@ -1198,6 +1201,32 @@ export const layer = Layer.effect(
           .pipe(Effect.ignore)
       })
 
+    const publishDegradedWarning = (sessionID: Session.ID, decision: ReturnType<typeof degradedDecision>, warnShare: number) =>
+      Effect.gen(function* () {
+        const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
+        if (!bus) return
+        const share = decision.windowSize === 0 ? 0 : decision.degradedCount / decision.windowSize
+        const metadata = {
+          degradedWarning: true,
+          degradedCount: decision.degradedCount,
+          windowSize: decision.windowSize,
+          share,
+          warnShare,
+          warnSeq: decision.warnSeq,
+        }
+        yield* bus
+          .publish(
+            SessionEvent.Synthetic,
+            {
+              sessionID,
+              text: `LCM degraded warning (${decision.degradedCount}/${decision.windowSize} degraded summaries, share ${share.toFixed(3)} >= ${warnShare})`,
+              description: "LCM degraded warning",
+            },
+            { metadata: { lcm: metadata, ...metadata } },
+          )
+          .pipe(Effect.ignore)
+      })
+
     const resolve = (sessionID?: Session.ID) =>
       Effect.gen(function* () {
         const control = sessionID === undefined ? emptyControl() : yield* provideDb(readControl(sessionID))
@@ -1396,7 +1425,13 @@ export const layer = Layer.effect(
             }
             const controlAfter = yield* provideDb(readControl(sessionID))
             const decision = degradedDecision(saved.doc, controlAfter, resolved.config)
-            if (!decision.stop) return summary({ status: "completed", ...pass }, saved.doc.nodes)
+            if (!decision.stop) {
+              if (decision.warning && decision.warnSeq !== undefined) {
+                yield* provideDb(writeControl(sessionID, { ...controlAfter, degradedWarnSeq: decision.warnSeq }))
+                yield* publishDegradedWarning(sessionID, decision, resolved.config.degradedWarnShare)
+              }
+              return summary({ status: "completed", ...pass }, saved.doc.nodes)
+            }
 
             const headlessResult = () =>
               resolved.config.headlessOnDegraded === "fail"
@@ -1650,6 +1685,10 @@ export const layer = Layer.effect(
             share: decision.windowSize === 0 ? 0 : decision.degradedCount / decision.windowSize,
             consecutive,
             stop: decision.stop || throttled || corrupted !== undefined,
+            warning:
+              !decision.stop &&
+              decision.windowSize >= 4 &&
+              decision.degradedCount / decision.windowSize >= settings.degradedWarnShare,
           },
           metrics: {
             failureReasons: countFailureReasons(Object.values(doc.nodes)),
@@ -2022,6 +2061,10 @@ export function validateControl(control: SessionLcmState.Control): { ok: boolean
     if (!isNonNegativeInt(control.degradedAckSeq)) errors.push("invalid degradedAckSeq")
     else if (control.degradedAckSeq > control.maxNodeId) errors.push("degradedAckSeq exceeds maxNodeId")
   }
+  if (control.degradedWarnSeq !== undefined) {
+    if (!isNonNegativeInt(control.degradedWarnSeq)) errors.push("invalid degradedWarnSeq")
+    else if (control.degradedWarnSeq > control.maxNodeId) errors.push("degradedWarnSeq exceeds maxNodeId")
+  }
   if (control.shadowTokensUsed !== undefined && !isNonNegativeInt(control.shadowTokensUsed))
     errors.push("invalid shadowTokensUsed")
   return { ok: errors.length === 0, errors }
@@ -2382,8 +2425,18 @@ export function condenseRoots(
 export function degradedDecision(
   doc: SessionLcmState.Document,
   control: SessionLcmState.Control,
-  config: Pick<LcmConfig, "degradedWindow" | "degradedStopShare" | "degradedStopConsecutive">,
-): { stop: boolean; consecutive: boolean; share: boolean; windowSize: number; degradedCount: number } {
+  config: Pick<LcmConfig, "degradedWindow" | "degradedStopShare" | "degradedStopConsecutive"> & {
+    readonly degradedWarnShare?: number
+  },
+): {
+  stop: boolean
+  consecutive: boolean
+  share: boolean
+  warning: boolean
+  windowSize: number
+  degradedCount: number
+  warnSeq?: number
+} {
   const ack = control.degradedAckSeq ?? 0
   const ids = Object.keys(doc.nodes)
     .filter((id) => nodeIDPattern.test(id) && nodeNumber(id) > ack)
@@ -2394,7 +2447,21 @@ export function degradedDecision(
   for (let i = windowIds.length - 1; i >= 0 && doc.nodes[windowIds[i]].degraded; i--) trailing++
   const consecutive = trailing >= config.degradedStopConsecutive
   const share = windowIds.length >= 4 && degradedCount / windowIds.length > config.degradedStopShare
-  return { stop: consecutive || share, consecutive, share, windowSize: windowIds.length, degradedCount }
+  const stop = consecutive || share
+  const warnShare = config.degradedWarnShare ?? DEFAULT_SETTINGS.degradedWarnShare
+  const warnAck = Math.max(control.degradedWarnSeq ?? 0, ack)
+  const unwarned = windowIds.some((id) => nodeNumber(id) > warnAck)
+  const warning = !stop && unwarned && windowIds.length >= 4 && degradedCount / windowIds.length >= warnShare
+  const last = windowIds.at(-1)
+  return {
+    stop,
+    consecutive,
+    share,
+    warning,
+    windowSize: windowIds.length,
+    degradedCount,
+    ...(warning && last !== undefined ? { warnSeq: nodeNumber(last) } : {}),
+  }
 }
 
 export function reconcileHistory(
