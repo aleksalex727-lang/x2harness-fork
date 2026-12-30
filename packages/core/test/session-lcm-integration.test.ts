@@ -1,6 +1,14 @@
 import { expect } from "bun:test"
 import { TestAI } from "@opencode/ai/testing"
-import { AIError, CompactionCheckpointResponse, ProviderID, StreamEvent, ToolDefinition, type LLMRequest } from "@opencode/ai/effect"
+import {
+  AIError,
+  CompactionCheckpointResponse,
+  HttpContext,
+  ProviderID,
+  StreamEvent,
+  ToolDefinition,
+  type LLMRequest,
+} from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { openai } from "@opencode/ai/providers"
 import { Agent } from "@opencode/core/agent"
@@ -2956,4 +2964,139 @@ it.live("P1.2: timeout before any summary call reports 0/0/timeout without stale
     expect(compactCalls).toBe(0)
     expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
   }),
+)
+
+for (const status of [429, 500] as const) {
+  it.live(`P1.2: transport AIError ${status} triggers bounded backoff retries with billed accounting`, () =>
+    Effect.gen(function* () {
+      yield* resetFake()
+      const lcm = yield* configureLcm({
+        chunkTokens: 130,
+        summaryTokens: 120,
+        summaryConcurrency: 2,
+        maxCompactionMs: 10_000,
+        maxBilledTokens: 500_000,
+      })
+      const sessionID = Session.ID.make(`ses_lcm_transport_${status}`)
+      const inputID = SessionMessage.ID.create()
+      const session = yield* insertSession(sessionID)
+      const messages = [
+        textUser(tokenText(40) + ` http-${status}-1`),
+        textAssistant(tokenText(40) + ` http-${status}-2`),
+        textUser(tokenText(40) + ` http-${status}-3`),
+      ]
+      yield* storeMessages(sessionID, messages)
+      const at: number[] = []
+      summaryFailure = () => {
+        at.push(Date.now())
+        if (at.length <= 2)
+          return new AIError({
+            reason: new AIError.Provider({
+              message: `http ${status}`,
+              problem: "internal",
+              http: new HttpContext({ url: "https://api.openai.com/v1/chat/completions", status, headers: {} }),
+            }),
+          })
+        return undefined
+      }
+      const observed = yield* captureCompactionEvents()
+      yield* Effect.yieldNow
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+        ),
+      ).toEqual({ status: "completed" })
+      expect(requests).toHaveLength(3)
+      expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(200)
+      expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(450)
+      expect(compactCalls).toBe(0)
+      const prompt = requests[0]!.messages
+        .at(-1)!
+        .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n")
+      const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 32_000
+      // Two failed attempts carry no usage (fail-closed reserve); the successful third bills provider fact 17.
+      const billed = reserve * 2 + (10 + 2 + 1 + 4)
+      const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+      expect(ended.metadata).toMatchObject({
+        billedTokens: billed,
+        billedTokensSpent: billed,
+        attempts: 3,
+        lcm: { billedTokens: billed, attempts: 3 },
+      })
+      expect((yield* lcm.status(sessionID, messages, 40)).metrics).toMatchObject({
+        billedTokensSpent: billed,
+        attempts: 3,
+      })
+    }),
+    { timeout: 10_000 },
+  )
+}
+
+it.live("P1.2: transport AIError 401 is not retried (one attempt per level, no backoff)", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      summaryConcurrency: 2,
+      maxCompactionMs: 10_000,
+      maxBilledTokens: 500_000,
+    })
+    const sessionID = Session.ID.make("ses_lcm_transport_401")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " http-401-1"),
+      textAssistant(tokenText(40) + " http-401-2"),
+      textUser(tokenText(40) + " http-401-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const startedAt = Date.now()
+    let calls = 0
+    let failures = 0
+    summaryFailure = () => {
+      if (++calls === 1) {
+        failures++
+        return new AIError({
+          reason: new AIError.Authentication({
+            message: "unauthorized",
+            http: new HttpContext({ url: "https://api.openai.com/v1/chat/completions", status: 401, headers: {} }),
+          }),
+        })
+      }
+      return undefined
+    }
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    const elapsed = Date.now() - startedAt
+    // L1 fails once with 401 (no retry); the existing L1 -> L2 escalation succeeds without backoff.
+    expect(requests).toHaveLength(2)
+    expect(failures).toBe(1)
+    expect(elapsed).toBeLessThan(200)
+    const prompt = requests[0]!.messages
+      .at(-1)!
+      .content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n")
+    const reserve = Math.ceil(SessionLcm.estimateTextTokensModel(prompt)) + 32_000
+    // The failed 401 keeps its full reserve; the successful L2 call bills provider fact 17.
+    const billed = reserve + (10 + 2 + 1 + 4)
+    const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({
+      billedTokens: billed,
+      billedTokensSpent: billed,
+      attempts: 2,
+      lcm: { billedTokens: billed, attempts: 2 },
+    })
+    expect((yield* lcm.status(sessionID, messages, 40)).metrics).toMatchObject({
+      billedTokensSpent: billed,
+      attempts: 2,
+    })
+  }),
+  { timeout: 10_000 },
 )
