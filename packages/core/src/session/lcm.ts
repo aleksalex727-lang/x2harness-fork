@@ -2397,7 +2397,9 @@ export function contextBreakdown(
   const scope = usage === null ? messages : messages.slice(0, usage.index)
   const rendered = renderContext(scope, documentWithin(doc, scope), keepTokens)
   const tailMessages = rendered.block === "" ? scope.filter(isDisplayed) : rendered.messages.slice(1)
-  const sentTail = truncateTailMessages(tailMessages, rule)
+  // Tail truncation only applies when the LCM block with roots is actually rendered; before the first
+  // compaction there is no graph/expand, so the outgoing prompt and status.context stay full.
+  const sentTail = truncateTailMessages(tailMessages, rendered.block === "" ? TAIL_TRUNCATION_OFF : rule)
   const scaffold = Math.max(0, scaffoldTokens)
   const graph = rendered.block === "" ? 0 : estimateTextTokensModel(rendered.block)
   const tail = sentTail.reduce((sum, message) => sum + estimateMessageTokensModel(message), 0)

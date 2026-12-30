@@ -521,6 +521,57 @@ it.effect("LCM manual compaction builds leaves, publishes digest and renders blo
   }),
 )
 
+it.effect("R4 tail rule is gated by LCM roots: no truncation before first compaction, applied after", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({
+      chunkTokens: 130,
+      summaryTokens: 120,
+      tailToolMaxAgeMessages: 2,
+      tailToolMaxTokens: 800,
+      tailReasoningMaxTokens: 0,
+    })
+    const sessionID = Session.ID.make("ses_lcm_tail_roots_gate")
+    const inputID = SessionMessage.ID.make("msg_lcm_tail_roots_gate")
+    const session = yield* insertSession(sessionID)
+    const first = textUser(tokenText(200) + " Older question GATED-ROOTS-ALPHA")
+    const oldTool = toolAssistant("x".repeat(5_000), "call_gated_roots")
+    const tailUser = textUser(tokenText(60) + " Newest turn GATED-ROOTS-GAMMA")
+    const messages = [first, oldTool, tailUser]
+    yield* storeMessages(sessionID, messages)
+    const contextService = yield* SessionContext.Service
+    const selection = yield* contextService.select(sessionID)
+
+    const before = yield* contextService.load(selection)
+    expect(before.tailRule).toBeUndefined()
+    const preparedBefore = yield* primaryMessages(before)
+    expect(JSON.stringify(preparedBefore.request.messages)).toContain("x".repeat(4_000))
+    const beforeStatus = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    expect(yield* SessionLcm.Service.use((lcm) => lcm.resolve(sessionID))).toMatchObject({ ok: true, engine: "lcm" })
+    yield* Effect.yieldNow
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID })
+    expect(yield* compaction.compact({ reason: "manual", context: loaded(session, messages), inputID })).toEqual({
+      status: "completed",
+    })
+
+    const postTool = toolAssistant("y".repeat(5_000), "call_gated_roots_post")
+    const postUser = textUser("Fresh turn after compaction GATED-ROOTS-POST")
+    yield* storeMessages(sessionID, [postTool, postUser])
+
+    const after = yield* contextService.load(selection)
+    expect(after.tailRule).toEqual({ toolMaxAgeMessages: 2, toolMaxTokens: 800, reasoningMaxTokens: 0 })
+    const preparedAfter = yield* primaryMessages(after)
+    const afterPayload = JSON.stringify(preparedAfter.request.messages)
+    expect(afterPayload).not.toContain("y".repeat(4_000))
+    expect(afterPayload).toContain("Tool result truncated")
+    const afterStatus = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    expect(afterStatus.context!.tail).toBeLessThan(beforeStatus.context!.tail)
+  }),
+)
+
 it.effect("auto respects threshold and settings.auto, precompute is a no-op under lcm", () =>
   Effect.gen(function* () {
     yield* resetFake()

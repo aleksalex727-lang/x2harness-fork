@@ -327,16 +327,21 @@ const layer = Layer.effect(
       let messages = history.entries
         .map((entry) => entry.message)
         .filter((message) => !lcmActive || message.type !== "compaction")
+      let renderedRoots = 0
       if (lcmActive && lcm) {
         const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
-        messages = (yield* lcm.render(
+        const rendered = yield* lcm.render(
           session.id,
           messages,
           compaction?.keepTokens() ?? SessionLcm.DEFAULT_KEEP_TOKENS,
-        )).messages
+        )
+        messages = rendered.messages
+        renderedRoots = rendered.rootIds.length
       }
       const tailRule =
-        lcmActive && lcm && resolved?.ok === true ? SessionLcm.tailRuleFromSettings(resolved.config) : undefined
+        lcmActive && lcm && resolved?.ok === true && renderedRoots > 0
+          ? SessionLcm.tailRuleFromSettings(resolved.config)
+          : undefined
       return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages), tailRule }
     })
 

@@ -278,6 +278,9 @@ describe("R4 tail truncation semantics", () => {
     expect(r4Breakdown.scaffold).toBe(fullBreakdown.scaffold)
     expect(r4Breakdown.tail).toBeLessThan(fullBreakdown.tail)
     expect(r4Breakdown.model).toBe(r4Breakdown.scaffold + r4Breakdown.graph + r4Breakdown.tail)
+    const noRootsR4 = SessionLcm.contextBreakdown(history, SessionLcm.emptyDocument(), 15_000, 20_565, RULE_R4)
+    const noRootsOff = SessionLcm.contextBreakdown(history, SessionLcm.emptyDocument(), 15_000, 20_565, SessionLcm.TAIL_TRUNCATION_OFF)
+    expect(noRootsR4.tail).toBe(noRootsOff.tail)
     expect(JSON.stringify(history)).toBe(before)
   })
 
