@@ -118,6 +118,15 @@ export const Status = Schema.Struct({
     prefixRewrittenAtCompaction: Schema.Boolean.pipe(optional).annotate({
       description: "Snapshot of the last compaction (false when no root prefix rewrite occurred).",
     }),
+    billedTokensSpent: NonNegativeInt.pipe(optional).annotate({
+      description: "Billed tokens reported or reserved by the last LCM compaction.",
+    }),
+    attempts: NonNegativeInt.pipe(optional).annotate({
+      description: "Summary calls launched by the last LCM compaction.",
+    }),
+    reason: Schema.Literals(["budget-exceeded"]).pipe(optional).annotate({
+      description: "Why the last LCM compaction stopped, when it stopped before completing.",
+    }),
   }),
 }).annotate({ identifier: "SessionLcmState.Status" })
 export interface Status extends Schema.Schema.Type<typeof Status> {}

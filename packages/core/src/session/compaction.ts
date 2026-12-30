@@ -64,6 +64,9 @@ const lcmDetails = (
     | "tokensWas"
     | "tokensBecame"
     | "prefixRewrittenAtCompaction"
+    | "billedTokensSpent"
+    | "attempts"
+    | "reason"
   >,
 ) => ({
   nodes: result.nodes ?? [],
@@ -73,9 +76,12 @@ const lcmDetails = (
   degradedCount: result.degradedCount ?? 0,
   tokensWas: result.tokensWas ?? 0,
   tokensBecame: result.tokensBecame ?? 0,
+  billedTokens: result.billedTokensSpent ?? 0,
+  attempts: result.attempts ?? 0,
   ...(result.prefixRewrittenAtCompaction !== undefined
     ? { prefixRewrittenAtCompaction: result.prefixRewrittenAtCompaction }
     : {}),
+  ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" as const } : {}),
 })
 
 /** A prompt's size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
@@ -433,11 +439,18 @@ export const layer = Layer.effect(
         keepTokens,
         model: model.context.model.ref,
         summarize,
+        maxOutputTokens: model.context.model.limit
+          ? SessionModelRequest.outputLimit(model.context.model.limit)
+          : undefined,
       })
       const reason = trigger.reason === "manual" ? "manual" : "auto"
       const spentUsage = usage.length === 0 ? undefined : usage.reduce((a, b) => SessionUsage.add(a, b))
       const metadata = {
         lcm: lcmDetails(result),
+        billedTokens: result.billedTokensSpent ?? 0,
+        billedTokensSpent: result.billedTokensSpent ?? 0,
+        attempts: result.attempts ?? 0,
+        ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" as const } : {}),
         ...(result.digest ? { digest: result.digest } : {}),
         ...(result.roots ? { roots: result.roots } : {}),
         ...(result.nodes ? { nodes: result.nodes } : {}),
@@ -487,12 +500,22 @@ export const layer = Layer.effect(
     })
 
     /** One L1/L2 summary call over the existing compaction transport, billed once on stream finish. */
-    const makeSummaryCall = (
-      context: SessionContext.Loaded,
-      usage: SessionUsage.Recorded[],
-    ): SessionLcm.SummaryCall =>
-      (input) =>
-        Effect.gen(function* () {
+    const makeSummaryCall =
+      (context: SessionContext.Loaded, usage: SessionUsage.Recorded[]): SessionLcm.SummaryCall =>
+      (input) => {
+        const attemptUsage: SessionUsage.Recorded[] = []
+        const recorded = (): SessionLcm.SummaryUsage | undefined => {
+          const last = attemptUsage.at(-1)
+          if (!last) return undefined
+          return {
+            input: last.tokens.input,
+            cacheRead: last.tokens.cache.read,
+            cacheWrite: last.tokens.cache.write,
+            output: last.tokens.output,
+            reasoning: last.tokens.reasoning,
+          }
+        }
+        return Effect.gen(function* () {
           const message = SessionMessage.User.make({
             id: SessionMessage.ID.create(),
             type: "user",
@@ -504,17 +527,19 @@ export const layer = Layer.effect(
           // a reasoning model spends part of maxTokens before any visible text, so the request keeps the
           // output limit sized by the compaction transport (reasoning and summary output have separate budgets).
           const request: LLMRequest = prepared.request
-          const reply = yield* lcmStream(context, request, prepared, usage)
+          const reply = yield* lcmStream(context, request, prepared, attemptUsage)
           const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)
-          if (!validated.ok) return { ok: false as const, reason: validated.reason }
-          return { ok: true as const, text: validated.text }
+          if (!validated.ok) return { ok: false as const, reason: validated.reason, usage: recorded() }
+          return { ok: true as const, text: validated.text, usage: recorded() }
         }).pipe(
           Effect.catch(() =>
             Effect.logWarning("LCM summary call failed", { sessionID: context.session.id }).pipe(
-              Effect.as<SessionLcm.SummaryOutcome>({ ok: false, reason: "error" }),
+              Effect.as<SessionLcm.SummaryOutcome>({ ok: false, reason: "error", usage: recorded() }),
             ),
           ),
+          Effect.ensuring(Effect.sync(() => usage.push(...attemptUsage))),
         )
+      }
 
     const lcmStream = (
       context: SessionContext.Loaded,

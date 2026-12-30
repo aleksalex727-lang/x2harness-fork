@@ -38,6 +38,7 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedStopShare: StopShare.pipe(optional),
   degradedStopConsecutive: PositiveInt.pipe(optional),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
+  maxBilledTokens: PositiveInt.pipe(optional),
 }) {}
 
 export class Info extends Schema.Class<Info>("Config.Compaction")({

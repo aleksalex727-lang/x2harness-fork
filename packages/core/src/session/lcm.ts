@@ -37,6 +37,7 @@ export type Settings = {
   degradedStopShare: number
   degradedStopConsecutive: number
   contextScaffoldTokens: number
+  maxBilledTokens: number
 }
 
 /** G0-fitted weights for the full outgoing prompt representation; never used as provider fact. */
@@ -57,6 +58,7 @@ export const DEFAULT_SETTINGS: Settings = {
   degradedStopShare: 0.25,
   degradedStopConsecutive: 2,
   contextScaffoldTokens: DEFAULT_CONTEXT_SCAFFOLD_TOKENS,
+  maxBilledTokens: 175_000,
 }
 
 export type Editor = {
@@ -135,7 +137,93 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isShare(settings.degradedStopShare, 0, 1)) return "degradedStopShare"
   if (!isInt(settings.degradedStopConsecutive, 1)) return "degradedStopConsecutive"
   if (!isInt(settings.contextScaffoldTokens, 0)) return "contextScaffoldTokens"
+  if (!isInt(settings.maxBilledTokens, 1)) return "maxBilledTokens"
   return undefined
+}
+
+export type SummaryUsage = {
+  readonly input: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly output: number
+  readonly reasoning: number
+}
+
+/** Full billed formula per attempt: input + cache.read + cache.write + output + reasoning. */
+export const billedSummaryTokens = (usage: SummaryUsage) =>
+  usage.input + usage.cacheRead + usage.cacheWrite + usage.output + usage.reasoning
+
+export class BudgetExceeded extends Error {
+  readonly _tag = "BudgetExceeded" as const
+  constructor(
+    readonly billedTokensSpent: number,
+    readonly limit: number,
+    readonly attempts: number,
+  ) {
+    super(
+      `LCM billed token cap exceeded (budget-exceeded): ${billedTokensSpent} of ${limit} billed tokens in ${attempts} attempt(s)`,
+    )
+  }
+}
+
+export type BudgetSnapshot = {
+  readonly spentActual: number
+  readonly reservedInFlight: number
+  readonly billedTokensSpent: number
+  readonly attempts: number
+  readonly exceeded: boolean
+}
+
+/** One compaction's billed-token budget: reserve before each call, replace with usage fact on response. */
+export const createBudget = (limit: number, estimateReserve: (prompt: string) => number) => {
+  let spentActual = 0
+  let reservedInFlight = 0
+  let attempts = 0
+  let exceeded = false
+  const snapshot = (): BudgetSnapshot => ({
+    spentActual,
+    reservedInFlight,
+    billedTokensSpent: spentActual + reservedInFlight,
+    attempts,
+    exceeded,
+  })
+  const reserve = (prompt: string): number | undefined => {
+    const needed = Math.max(0, estimateReserve(prompt))
+    if (exceeded || spentActual + reservedInFlight + needed > limit) {
+      exceeded = true
+      return undefined
+    }
+    attempts++
+    reservedInFlight += needed
+    return needed
+  }
+  const settle = (reserved: number, usage?: SummaryUsage) => {
+    reservedInFlight -= reserved
+    // Without provider usage the full reserve stays billed (fail-closed), never zero.
+    spentActual += usage === undefined ? reserved : billedSummaryTokens(usage)
+    if (spentActual + reservedInFlight > limit) exceeded = true
+  }
+  const wrap =
+    (call: SummaryCall): SummaryCall =>
+    (input) =>
+      Effect.gen(function* () {
+        const reserved = reserve(input.prompt)
+        if (reserved === undefined)
+          return yield* Effect.fail(new BudgetExceeded(spentActual + reservedInFlight, limit, attempts))
+        let settled = false
+        const settleOnce = (usage?: SummaryUsage) => {
+          if (settled) return
+          settled = true
+          settle(reserved, usage)
+        }
+        // Effect.exit also settles on interruption, keeping the reserve fail-closed.
+        const exit = yield* Effect.exit(call(input))
+        settleOnce(Exit.isSuccess(exit) ? exit.value.usage : undefined)
+        if (exceeded) return yield* Effect.fail(new BudgetExceeded(spentActual + reservedInFlight, limit, attempts))
+        if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause)
+        return exit.value
+      })
+  return { reserve, settle, snapshot, wrap }
 }
 
 export type SummaryCallInput = {
@@ -145,10 +233,10 @@ export type SummaryCallInput = {
 }
 
 export type SummaryOutcome =
-  | { readonly ok: true; readonly text: string }
-  | { readonly ok: false; readonly reason: "error" | "empty" | "invalid" | "timeout" }
+  | { readonly ok: true; readonly text: string; readonly usage?: SummaryUsage }
+  | { readonly ok: false; readonly reason: "error" | "empty" | "invalid" | "timeout"; readonly usage?: SummaryUsage }
 
-export type SummaryCall = (input: SummaryCallInput) => Effect.Effect<SummaryOutcome, never>
+export type SummaryCall = (input: SummaryCallInput) => Effect.Effect<SummaryOutcome, BudgetExceeded>
 
 export type CompactInput = {
   readonly sessionID: Session.ID
@@ -156,6 +244,8 @@ export type CompactInput = {
   readonly keepTokens: number
   readonly summarize: SummaryCall
   readonly model?: SessionLcmState.ModelRef
+  /** Upper bound of the transport's output limit, used for the pre-call reserve. */
+  readonly maxOutputTokens?: number
 }
 
 export type CompactResult = {
@@ -169,6 +259,8 @@ export type CompactResult = {
   readonly degradedCount?: number
   readonly tokensWas?: number
   readonly tokensBecame?: number
+  readonly billedTokensSpent?: number
+  readonly attempts?: number
   readonly reason?:
     | "nothing-to-compact"
     | "manual-only"
@@ -176,6 +268,7 @@ export type CompactResult = {
     | "corrupted"
     | "conflict"
     | "degraded"
+    | "budget-exceeded"
     | Extract<SummaryOutcome, { ok: false }>["reason"]
   readonly error?: SessionError.Error
   readonly degradedStop?: boolean
@@ -326,7 +419,7 @@ export const makeSummarizer = (
     messageIds: string[],
     text: string,
     originals: ReadonlyArray<SessionMessage.Info>,
-  ): Effect.Effect<SummaryAttempt> =>
+  ): Effect.Effect<SummaryAttempt, BudgetExceeded> =>
     Effect.gen(function* () {
       for (const level of [1, 2] as const) {
         const checked = yield* attempt(level, messageIds, text)
@@ -814,6 +907,10 @@ export const layer = Layer.effect(
     })
     const active = new Map<string, Deferred.Deferred<void>>()
     const expandMetrics = new Map<string, { calls: number; hits: number }>()
+    const lastCompaction = new Map<
+      string,
+      { readonly billedTokensSpent: number; readonly attempts: number; readonly reason?: "budget-exceeded" }
+    >()
     const layerScope = yield* Scope.Scope
 
     const isHeadless = (sessionID: Session.ID) =>
@@ -906,155 +1003,201 @@ export const layer = Layer.effect(
     const compact = (input: CompactInput) =>
       runExclusive(
         input.sessionID,
-        Effect.gen(function* () {
-          const sessionID = input.sessionID
-          const resolved = yield* resolve(sessionID)
-          if (!resolved.ok || resolved.engine === "native") return { status: "skipped" as const }
-          if (resolved.manualOnly && input.reason !== "manual")
-            return { status: "skipped" as const, reason: "manual-only" as const }
-          if (yield* isRebuildThrottled(sessionID))
-            return { status: "skipped" as const, reason: "throttled" as const }
-
-          const { doc, corrupted } = yield* provideDb(readDocument(sessionID))
-          if (corrupted !== undefined) return { status: "failed" as const, reason: "corrupted" as const }
-          const messages = yield* provideDb(loadSessionMessages(sessionID))
-          const tokensWas = Token.estimate(messages.filter(isDisplayed).map(messageText).filter(Boolean).join("\n"))
-          const messageById = new Map<string, SessionMessage.Info>(messages.map((message) => [message.id, message]))
-          const summary = (
-            result: CompactResult,
-            nodesIn: Record<string, SessionLcmState.Node> = doc.nodes,
-          ): CompactResult => {
-            const nodes = Object.keys(nodesIn).sort((a, b) => nodeNumber(a) - nodeNumber(b))
-            const degradedCount = result.degradedCount ?? 0
-            const tokensBecame = result.tokensBecame ?? tokensWas
-            const roots = result.roots?.length ?? 0
-            return {
-              ...result,
-              nodes,
-              degraded: degradedCount > 0,
-              degradedCount,
-              tokensWas,
-              tokensBecame,
-              digest: `LCM: ${result.messageIds?.length ?? 0} сообщений → ${roots} сводок, ${tokensWas} → ${tokensBecame} токена (${roots} roots)`,
-            }
+        Effect.suspend((): Effect.Effect<CompactResult> => {
+          let budget: ReturnType<typeof createBudget> | undefined
+          const record = (result: CompactResult): CompactResult => {
+            const spent = budget?.snapshot()
+            lastCompaction.set(input.sessionID, {
+              billedTokensSpent: spent?.billedTokensSpent ?? 0,
+              attempts: spent?.attempts ?? 0,
+              ...(result.reason === "budget-exceeded" ? { reason: "budget-exceeded" } : {}),
+            })
+            return result
           }
+          return Effect.gen(function* () {
+            const sessionID = input.sessionID
+            const resolved = yield* resolve(sessionID)
+            if (!resolved.ok || resolved.engine === "native") return { status: "skipped" as const }
+            if (resolved.manualOnly && input.reason !== "manual")
+              return { status: "skipped" as const, reason: "manual-only" as const }
+            if (yield* isRebuildThrottled(sessionID))
+              return { status: "skipped" as const, reason: "throttled" as const }
 
-          const summarizeUnit = makeSummarizer(input.summarize, resolved.config)
-
-          const reconciled = reconcileHistory(doc, messages)
-          let working = reconciled.doc
-          if (reconciled.removed.length > 0) {
-            const saved = yield* provideDb(compareAndSetDocument(sessionID, doc.rev, working))
-            if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, doc.nodes)
-            working = saved.doc
-          }
-          const control = yield* provideDb(readControl(sessionID))
-          const { chunks } = planLeaves(
-            messages,
-            working.roots,
-            working.nodes,
-            input.keepTokens,
-            resolved.config.chunkTokens,
-          )
-          if (chunks.length === 0)
-            return working.roots.length === 0
-              ? { status: "skipped" as const, reason: "nothing-to-compact" as const }
-              : summary({ status: "completed" as const, prefixRewrittenAtCompaction: false })
-
-          const leaves = yield* buildLeaves(chunks, messageById, summarizeUnit, resolved.config, input.model)
-
-          const applied = applyLeafNodes(working, leaves, control)
-          // Condensation is allowed only at the compaction epoch boundary, before CAS.
-          const condensed = yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
-          const saved = yield* provideDb(
-            compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, condensed.doc),
-          )
-          if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, working.nodes)
-          const rendered = renderContext(messages, saved.doc, input.keepTokens)
-          const degradedCount = Object.values(saved.doc.nodes).filter((node) => node.degraded).length
-          const pass = {
-            roots: rendered.rootIds,
-            messageIds: rendered.rootIds.flatMap((id) => saved.doc.nodes[id].messageIds),
-            degradedCount,
-            prefixRewrittenAtCompaction: condensed.prefixRewritten,
-            tokensBecame: Token.estimate(
-              [rendered.block, ...rendered.messages.slice(1).map(messageText)].filter(Boolean).join("\n"),
-            ),
-          }
-          const controlAfter = yield* provideDb(readControl(sessionID))
-          const decision = degradedDecision(saved.doc, controlAfter, resolved.config)
-          if (!decision.stop) return summary({ status: "completed", ...pass }, saved.doc.nodes)
-
-          const headlessResult = () =>
-            resolved.config.headlessOnDegraded === "fail"
-              ? summary(
-                  {
-                    status: "failed" as const,
-                    reason: "degraded" as const,
-                    error: { type: "compaction.degraded", message: "LCM degraded threshold reached" },
-                    degradedStop: true,
-                    ...pass,
-                  },
-                  saved.doc.nodes,
-                )
-              : summary({ status: "completed" as const, degradedStop: true, ...pass }, saved.doc.nodes)
-          if (yield* isHeadless(sessionID)) {
-            if (resolved.config.headlessOnDegraded !== "fail")
-              yield* provideDb(writeControl(sessionID, { ...controlAfter, mode: "active" }))
-            return headlessResult()
-          }
-
-          // Interactive stop: park automatic LCM until the user chooses, without blocking the compaction request.
-          yield* provideDb(writeControl(sessionID, { ...controlAfter, mode: "manual" }))
-          yield* publishDegradedChoice(sessionID, decision)
-          const forms = Option.getOrUndefined(yield* Effect.serviceOption(Form.Service))
-          const form = forms
-            ? yield* forms
-                .create({
-                  sessionID,
-                  title: "LCM degraded",
-                  metadata: {
-                    kind: "lcm-degraded",
-                    degradedCount: decision.degradedCount,
-                    windowSize: decision.windowSize,
-                  },
-                  fields: [
-                    {
-                      key: "action",
-                      type: "string",
-                      required: true,
-                      title: "How to proceed",
-                      options: [
-                        { value: "continue", label: "Continue with degraded LCM summaries" },
-                        { value: "native", label: "Switch to native compaction" },
-                        { value: "manual", label: "Keep LCM paused (manual)" },
-                      ],
-                    },
-                  ],
-                })
-                .pipe(Effect.orElseSucceed(() => undefined))
-            : undefined
-          if (!forms || !form) return headlessResult()
-          yield* forms
-            .state(form.id)
-            .pipe(
-              Effect.timeout(Duration.millis(DEGRADED_FORM_TIMEOUT_MS)),
-              Effect.flatMap((state) =>
-                writeDegradedChoice(
-                  sessionID,
-                  saved.doc,
-                  state.status === "answered" && typeof state.answer.action === "string"
-                    ? state.answer.action
-                    : "manual",
-                ),
-              ),
-              Effect.ignore,
-              Effect.forkIn(layerScope),
+            const { doc, corrupted } = yield* provideDb(readDocument(sessionID))
+            if (corrupted !== undefined) return { status: "failed" as const, reason: "corrupted" as const }
+            const messages = yield* provideDb(loadSessionMessages(sessionID))
+            const tokensWas = Token.estimate(messages.filter(isDisplayed).map(messageText).filter(Boolean).join("\n"))
+            const messageById = new Map<string, SessionMessage.Info>(messages.map((message) => [message.id, message]))
+            const runBudget = createBudget(
+              resolved.config.maxBilledTokens,
+              (prompt) =>
+                Math.ceil(estimateTextTokensModel(prompt)) + (input.maxOutputTokens ?? resolved.config.summaryTokens),
             )
-          return summary(
-            { status: "completed" as const, degradedStop: true, mode: "manual" as const, ...pass },
-            saved.doc.nodes,
-          )
+            budget = runBudget
+            const summarizeUnit = makeSummarizer(runBudget.wrap(input.summarize), resolved.config)
+            const summary = (
+              result: CompactResult,
+              nodesIn: Record<string, SessionLcmState.Node> = doc.nodes,
+            ): CompactResult => {
+              const nodes = Object.keys(nodesIn).sort((a, b) => nodeNumber(a) - nodeNumber(b))
+              const degradedCount = result.degradedCount ?? 0
+              const tokensBecame = result.tokensBecame ?? tokensWas
+              const roots = result.roots?.length ?? 0
+              const spent = runBudget.snapshot()
+              return {
+                ...result,
+                nodes,
+                degraded: degradedCount > 0,
+                degradedCount,
+                tokensWas,
+                tokensBecame,
+                billedTokensSpent: spent.billedTokensSpent,
+                attempts: spent.attempts,
+                digest: `LCM: ${result.messageIds?.length ?? 0} сообщений → ${roots} сводок, ${tokensWas} → ${tokensBecame} токена (${roots} roots)`,
+              }
+            }
+            const budgetFailure = (cause: BudgetExceeded): CompactResult => {
+              const spent = runBudget.snapshot()
+              return {
+                status: "failed",
+                reason: "budget-exceeded",
+                billedTokensSpent: spent.billedTokensSpent,
+                attempts: spent.attempts,
+                error: { type: "compaction.failed", message: cause.message },
+              }
+            }
+
+            const reconciled = reconcileHistory(doc, messages)
+            let working = reconciled.doc
+            if (reconciled.removed.length > 0) {
+              const saved = yield* provideDb(compareAndSetDocument(sessionID, doc.rev, working))
+              if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, doc.nodes)
+              working = saved.doc
+            }
+            const control = yield* provideDb(readControl(sessionID))
+            const { chunks } = planLeaves(
+              messages,
+              working.roots,
+              working.nodes,
+              input.keepTokens,
+              resolved.config.chunkTokens,
+            )
+            if (chunks.length === 0) {
+              if (working.roots.length === 0)
+                return { status: "skipped" as const, reason: "nothing-to-compact" as const }
+              // An empty compaction closes the epoch: align the durable snapshot with the event.
+              if (working.prefixRewrittenAtCompaction === true) {
+                const cleared = yield* provideDb(
+                  compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, {
+                    ...working,
+                    prefixRewrittenAtCompaction: false,
+                  }),
+                )
+                if (!cleared.ok) return summary({ status: "failed", reason: "conflict" }, doc.nodes)
+              }
+              return summary({ status: "completed" as const, prefixRewrittenAtCompaction: false })
+            }
+
+            // Every leaf and condensation call finishes within the cap before the single final CAS.
+            const built = yield* Effect.gen(function* () {
+              const leaves = yield* buildLeaves(chunks, messageById, summarizeUnit, resolved.config, input.model)
+              const applied = applyLeafNodes(working, leaves, control)
+              // Condensation is allowed only at the compaction epoch boundary, before CAS.
+              const condensed = yield* condenseRoots(applied.doc, applied.control, summarizeUnit, resolved.config)
+              const saved = yield* provideDb(
+                compareAndSetDocument(sessionID, working.rev === 0 ? undefined : working.rev, condensed.doc),
+              )
+              return { condensed, saved }
+            }).pipe(Effect.catchTag("BudgetExceeded", (cause) => Effect.succeed(budgetFailure(cause))))
+            if ("status" in built) return built
+            const { condensed, saved } = built
+            if (!saved.ok) return summary({ status: "failed", reason: "conflict" }, working.nodes)
+            const rendered = renderContext(messages, saved.doc, input.keepTokens)
+            const degradedCount = Object.values(saved.doc.nodes).filter((node) => node.degraded).length
+            const pass = {
+              roots: rendered.rootIds,
+              messageIds: rendered.rootIds.flatMap((id) => saved.doc.nodes[id].messageIds),
+              degradedCount,
+              prefixRewrittenAtCompaction: condensed.prefixRewritten,
+              tokensBecame: Token.estimate(
+                [rendered.block, ...rendered.messages.slice(1).map(messageText)].filter(Boolean).join("\n"),
+              ),
+            }
+            const controlAfter = yield* provideDb(readControl(sessionID))
+            const decision = degradedDecision(saved.doc, controlAfter, resolved.config)
+            if (!decision.stop) return summary({ status: "completed", ...pass }, saved.doc.nodes)
+
+            const headlessResult = () =>
+              resolved.config.headlessOnDegraded === "fail"
+                ? summary(
+                    {
+                      status: "failed" as const,
+                      reason: "degraded" as const,
+                      error: { type: "compaction.degraded", message: "LCM degraded threshold reached" },
+                      degradedStop: true,
+                      ...pass,
+                    },
+                    saved.doc.nodes,
+                  )
+                : summary({ status: "completed" as const, degradedStop: true, ...pass }, saved.doc.nodes)
+            if (yield* isHeadless(sessionID)) {
+              if (resolved.config.headlessOnDegraded !== "fail")
+                yield* provideDb(writeControl(sessionID, { ...controlAfter, mode: "active" }))
+              return headlessResult()
+            }
+
+            // Interactive stop: park automatic LCM until the user chooses, without blocking the compaction request.
+            yield* provideDb(writeControl(sessionID, { ...controlAfter, mode: "manual" }))
+            yield* publishDegradedChoice(sessionID, decision)
+            const forms = Option.getOrUndefined(yield* Effect.serviceOption(Form.Service))
+            const form = forms
+              ? yield* forms
+                  .create({
+                    sessionID,
+                    title: "LCM degraded",
+                    metadata: {
+                      kind: "lcm-degraded",
+                      degradedCount: decision.degradedCount,
+                      windowSize: decision.windowSize,
+                    },
+                    fields: [
+                      {
+                        key: "action",
+                        type: "string",
+                        required: true,
+                        title: "How to proceed",
+                        options: [
+                          { value: "continue", label: "Continue with degraded LCM summaries" },
+                          { value: "native", label: "Switch to native compaction" },
+                          { value: "manual", label: "Keep LCM paused (manual)" },
+                        ],
+                      },
+                    ],
+                  })
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              : undefined
+            if (!forms || !form) return headlessResult()
+            yield* forms
+              .state(form.id)
+              .pipe(
+                Effect.timeout(Duration.millis(DEGRADED_FORM_TIMEOUT_MS)),
+                Effect.flatMap((state) =>
+                  writeDegradedChoice(
+                    sessionID,
+                    saved.doc,
+                    state.status === "answered" && typeof state.answer.action === "string"
+                      ? state.answer.action
+                      : "manual",
+                  ),
+                ),
+                Effect.ignore,
+                Effect.forkIn(layerScope),
+              )
+            return summary(
+              { status: "completed" as const, degradedStop: true, mode: "manual" as const, ...pass },
+              saved.doc.nodes,
+            )
+          }).pipe(Effect.map(record))
         }),
       )
 
@@ -1150,6 +1293,7 @@ export const layer = Layer.effect(
           .slice(-Math.max(1, settings.degradedWindow))
         let consecutive = 0
         for (let i = windowIds.length - 1; i >= 0 && doc.nodes[windowIds[i]].degraded; i--) consecutive++
+        const last = lastCompaction.get(sessionID)
         return {
           engine: resolved.ok ? resolved.engine : "native",
           configuredEngine: settings.engine,
@@ -1174,6 +1318,13 @@ export const layer = Layer.effect(
             // Snapshot of the last answered context (0 or 1), not a cumulative session counter.
             modelDriftCount: context.modelDrift ? 1 : 0,
             prefixRewrittenAtCompaction: doc.prefixRewrittenAtCompaction ?? false,
+            ...(last
+              ? {
+                  billedTokensSpent: last.billedTokensSpent,
+                  attempts: last.attempts,
+                  ...(last.reason ? { reason: last.reason } : {}),
+                }
+              : {}),
           },
         } satisfies SessionLcmState.Status
       })
@@ -1187,6 +1338,7 @@ export const layer = Layer.effect(
         yield* provideDb(writeControl(sessionID, { version: 1, mode: "manual", maxNodeId }))
         yield* clearRebuildFailure(sessionID)
         expandMetrics.delete(sessionID)
+        lastCompaction.delete(sessionID)
       })
 
     const visibleDocument = (sessionID: Session.ID) =>
@@ -1817,7 +1969,7 @@ export function condenseRoots(
   readonly control: SessionLcmState.Control
   readonly condensed: boolean
   readonly prefixRewritten: boolean
-}> {
+}, BudgetExceeded> {
   return Effect.gen(function* () {
     const fanIn = Math.max(2, Math.floor(config.condenseFanIn))
     let current = doc

@@ -897,4 +897,75 @@ describe("SessionLcm context model and breakdown", () => {
       expect(estimateA).toBeCloseTo(charSum, 8)
     }
   })
+
+  test("property: 200 random reserve/fact/in-flight sequences stay within cap and fail closed without usage", () => {
+    const rand = mulberry32(20261230)
+    for (let iteration = 0; iteration < 200; iteration++) {
+      const limit = 1_000 + Math.floor(rand() * 8_000)
+      const budget = SessionLcm.createBudget(limit, (prompt) => Number(prompt))
+      const inFlight: Array<{
+        readonly id: number
+        readonly reserve: number
+        readonly usage?: SessionLcm.SummaryUsage
+      }> = []
+      const oracleReserved = new Map<number, number>()
+      let oracleActual = 0
+      let nextID = 0
+      let launched = 0
+      let stopped = false
+
+      const accounted = () => oracleActual + [...oracleReserved.values()].reduce((sum, value) => sum + value, 0)
+
+      for (let step = 0; step < 12; step++) {
+        const need = 100 + Math.floor(rand() * 2_000)
+        stopped = stopped || accounted() > limit
+        const reserved = budget.reserve(String(need))
+        stopped = stopped || reserved === undefined
+        const allowed = !stopped && accounted() + need <= limit
+        expect(reserved === undefined).toBe(!allowed)
+        if (allowed) {
+          expect(reserved).toBe(need)
+          const id = nextID++
+          launched++
+          oracleReserved.set(id, reserved!)
+          const usage =
+            rand() < 0.3
+              ? undefined
+              : {
+                  input: Math.floor(rand() * 700),
+                  cacheRead: Math.floor(rand() * 200),
+                  cacheWrite: Math.floor(rand() * 200),
+                  output: Math.floor(rand() * 300),
+                  reasoning: Math.floor(rand() * 300),
+                }
+          inFlight.push({ id, reserve: reserved!, usage })
+        }
+        expect(budget.snapshot().billedTokensSpent).toBe(accounted())
+        expect(budget.snapshot().attempts).toBe(launched)
+
+        if (inFlight.length > 0 && rand() < 0.7) {
+          const index = Math.floor(rand() * inFlight.length)
+          const pending = inFlight.splice(index, 1)[0]!
+          budget.settle(pending.reserve, pending.usage)
+          oracleReserved.delete(pending.id)
+          const fact =
+            pending.usage === undefined
+              ? pending.reserve
+              : pending.usage.input +
+                pending.usage.cacheRead +
+                pending.usage.cacheWrite +
+                pending.usage.output +
+                pending.usage.reasoning
+          oracleActual += fact
+          const after = budget.snapshot()
+          expect(after.spentActual).toBe(oracleActual)
+          expect(after.billedTokensSpent).toBe(accounted())
+          expect(after.exceeded).toBe(stopped || accounted() > limit)
+        }
+      }
+      for (const pending of inFlight) budget.settle(pending.reserve, pending.usage)
+      const final = budget.snapshot()
+      expect(final.attempts).toBe(launched)
+    }
+  })
 })

@@ -58,6 +58,8 @@ let summaryFailure: ((request: LLMRequest) => AIError | undefined) | undefined
 let reasoningTokens = 0
 let streamDelay = 0
 let compactCalls = 0
+let summaryUsage: ((request: LLMRequest) => Record<string, number> | undefined) | undefined
+let summaryErrorWithUsage: ((request: LLMRequest) => boolean) | undefined
 
 const summaryModel = languageModel({
   id: "lcm-summary-model",
@@ -109,12 +111,26 @@ const fakeClient = TestAI.layer({
         }),
       )
     }
+    if (summaryErrorWithUsage?.(request))
+      return Stream.make(
+        StreamEvent.finish({
+          reason: "error",
+          usage: summaryUsage?.(request) ?? {
+            inputTokens: 10,
+            outputTokens: 4,
+            nonCachedInputTokens: 10,
+            cacheReadInputTokens: 2,
+            cacheWriteInputTokens: 1,
+            reasoningTokens: 0,
+          },
+        }),
+      )
     const text = summaryText ? summaryText(request) : defaultSummary(request)
     const finish = Stream.make(
       StreamEvent.textDelta({ id: "summary", text }),
       StreamEvent.finish({
         reason: "stop",
-        usage: {
+        usage: summaryUsage?.(request) ?? {
           inputTokens: 10,
           outputTokens: 4,
           nonCachedInputTokens: 10,
@@ -196,6 +212,8 @@ const resetFake = () =>
     reasoningTokens = 0
     streamDelay = 0
     compactCalls = 0
+    summaryUsage = undefined
+    summaryErrorWithUsage = undefined
   })
 
 const configureLcm = (settings: Partial<SessionLcm.Settings> = {}) =>
@@ -1751,5 +1769,365 @@ it.effect("P0.1/P0.3: compaction condenses old roots, lcm_expand returns origina
     expect(pages).toBe(expected)
     const foreign = yield* lcm.expand(sessionID, { nodeId: "s99" }).pipe(Effect.exit)
     expect(Exit.isFailure(foreign)).toBe(true)
+  }),
+)
+
+it.effect("P1.1: billed cap sums retries, failed attempts, cache.write and reasoning", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 10_000 })
+    const sessionID = Session.ID.make("ses_lcm_billed_sum")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " sum-1"),
+      textAssistant(tokenText(40) + " sum-2"),
+      textUser(tokenText(40) + " sum-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const calls: Array<SessionLcm.SummaryCallInput> = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.sync(() => {
+        calls.push(input)
+        if (calls.length === 1)
+          return {
+            ok: false as const,
+            reason: "error" as const,
+            usage: { input: 100, cacheRead: 50, cacheWrite: 30, output: 10, reasoning: 20 },
+          }
+        return {
+          ok: true as const,
+          text: "L2 recovered summary",
+          usage: { input: 200, cacheRead: 40, cacheWrite: 60, output: 30, reasoning: 70 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 5_000,
+    })
+    expect(result.status).toBe("completed")
+    expect(calls).toHaveLength(2)
+    expect(result.billedTokensSpent).toBe(210 + 400)
+    expect(result.attempts).toBe(2)
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.metrics).toMatchObject({ billedTokensSpent: 610, attempts: 2 })
+  }),
+)
+
+it.effect("P1.1: pre-flight reserve refuses the call before launch and leaves KV untouched", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 500 })
+    const sessionID = Session.ID.make("ses_lcm_billed_preflight")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " preflight-1"),
+      textAssistant(tokenText(40) + " preflight-2"),
+      textUser(tokenText(40) + " preflight-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    const controlBefore = yield* SessionLcm.readControl(sessionID)
+    let calls = 0
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        calls++
+        return { ok: true as const, text: "should not run" }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(result.status).toBe("failed")
+    expect(result.reason).toBe("budget-exceeded")
+    expect(result.billedTokensSpent).toBe(0)
+    expect(result.attempts).toBe(0)
+    expect(result.error?.message).toContain("500")
+    expect(result.error?.message).toContain("budget-exceeded")
+    expect(calls).toBe(0)
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+    expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.metrics).toMatchObject({ billedTokensSpent: 0, attempts: 0, reason: "budget-exceeded" })
+  }),
+)
+
+it.effect("P1.1: actual usage over cap aborts after the fact without CAS", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 2_000 })
+    const sessionID = Session.ID.make("ses_lcm_billed_fact")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " fact-1"),
+      textAssistant(tokenText(40) + " fact-2"),
+      textUser(tokenText(40) + " fact-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    const controlBefore = yield* SessionLcm.readControl(sessionID)
+    let calls = 0
+    const summarize: SessionLcm.SummaryCall = () =>
+      Effect.sync(() => {
+        calls++
+        return {
+          ok: true as const,
+          text: "expensive summary",
+          usage: { input: 2_000, cacheRead: 300, cacheWrite: 400, output: 200, reasoning: 100 },
+        }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    expect(calls).toBe(1)
+    expect(result.status).toBe("failed")
+    expect(result.reason).toBe("budget-exceeded")
+    expect(result.billedTokensSpent).toBe(3_000)
+    expect(result.attempts).toBe(1)
+    expect(result.error?.message).toContain("3000")
+    expect(result.error?.message).toContain("2000")
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+    expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+    const status = yield* lcm.status(sessionID, messages, 40)
+    expect(status.metrics).toMatchObject({ billedTokensSpent: 3_000, attempts: 1, reason: "budget-exceeded" })
+  }),
+)
+
+it.effect("P1.1: without usage the reserve stays accounted fail-closed", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const lcm = yield* configureLcm({ chunkTokens: 35, summaryTokens: 120, maxBilledTokens: 3_000 })
+    const sessionID = Session.ID.make("ses_lcm_billed_no_usage")
+    yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " nousage-1"),
+      textAssistant(tokenText(40) + " nousage-2"),
+      textUser(tokenText(40) + " nousage-3"),
+      textAssistant(tokenText(40) + " nousage-4"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    const controlBefore = yield* SessionLcm.readControl(sessionID)
+    const calls: Array<SessionLcm.SummaryCallInput> = []
+    const summarize: SessionLcm.SummaryCall = (input) =>
+      Effect.sync(() => {
+        calls.push(input)
+        return { ok: false as const, reason: "error" as const }
+      })
+    const result = yield* lcm.compact({
+      sessionID,
+      reason: "manual",
+      keepTokens: 40,
+      summarize,
+      maxOutputTokens: 1_000,
+    })
+    const expected = calls.reduce(
+      (sum, call) => sum + Math.ceil(SessionLcm.estimateTextTokensModel(call.prompt)) + 1_000,
+      0,
+    )
+    expect(calls).toHaveLength(2)
+    expect(expected).toBeGreaterThan(2_000)
+    expect(result.status).toBe("failed")
+    expect(result.reason).toBe("budget-exceeded")
+    expect(result.attempts).toBe(2)
+    expect(result.billedTokensSpent).toBe(expected)
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+    expect(yield* SessionLcm.readControl(sessionID)).toEqual(controlBefore)
+  }),
+)
+
+it.effect("P1.1: cap aborts with budget-exceeded event, no native fallback and fresh budget on manual retry", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 40_000 })
+    const sessionID = Session.ID.make("ses_lcm_billed_event")
+    const inputID = SessionMessage.ID.make("msg_lcm_billed_event")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " event-1"),
+      textAssistant(tokenText(40) + " event-2"),
+      textUser(tokenText(40) + " event-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const before = yield* SessionLcm.readDocument(sessionID)
+    summaryUsage = () => ({
+      inputTokens: 45_000,
+      outputTokens: 5_000,
+      nonCachedInputTokens: 25_000,
+      cacheReadInputTokens: 5_000,
+      cacheWriteInputTokens: 10_000,
+      reasoningTokens: 5_000,
+    })
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+    )
+    expect(outcome.status).toBe("failed")
+    if (outcome.status !== "failed") return
+    expect(outcome.error.type).toBe("compaction.failed")
+    expect(outcome.error.message).toContain("budget-exceeded")
+    expect(outcome.error.message).toContain("45000")
+    expect(outcome.error.message).toContain("40000")
+    expect(compactCalls).toBe(0)
+    expect(yield* SessionLcm.readDocument(sessionID)).toEqual(before)
+    const failed = observed.events.find((event) => event.type === SessionEvent.Compaction.Failed.type)!
+    expect(failed.metadata).toMatchObject({
+      reason: "budget-exceeded",
+      billedTokens: 45_000,
+      billedTokensSpent: 45_000,
+      attempts: 1,
+      lcm: { billedTokens: 45_000, attempts: 1, reason: "budget-exceeded" },
+    })
+    expect(failed.metadata?.digest).toBeUndefined()
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, messages, 40))
+    expect(status.metrics).toMatchObject({ billedTokensSpent: 45_000, attempts: 1, reason: "budget-exceeded" })
+
+    yield* resetFake()
+    const retryInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: retryInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID: retryInput }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect((yield* SessionLcm.readDocument(sessionID)).doc.roots).toHaveLength(1)
+  }),
+)
+
+it.effect("P1.1: transport usage on retry and failed attempt is billed with cache.write and reasoning", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120, maxBilledTokens: 100_000 })
+    const sessionID = Session.ID.make("ses_lcm_billed_transport")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " transport-1"),
+      textAssistant(tokenText(40) + " transport-2"),
+      textUser(tokenText(40) + " transport-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    let calls = 0
+    summaryErrorWithUsage = () => calls === 0
+    summaryUsage = (request) => {
+      calls++
+      if (calls === 1)
+        return {
+          inputTokens: 500,
+          outputTokens: 50,
+          nonCachedInputTokens: 300,
+          cacheReadInputTokens: 100,
+          cacheWriteInputTokens: 80,
+          reasoningTokens: 20,
+        }
+      return {
+        inputTokens: 600,
+        outputTokens: 80,
+        nonCachedInputTokens: 400,
+        cacheReadInputTokens: 100,
+        cacheWriteInputTokens: 90,
+        reasoningTokens: 10,
+      }
+    }
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(2)
+    // SessionUsage.tokens subtracts reasoningTokens from outputTokens, then the budget adds reasoningTokens back.
+    const first = 300 + 100 + 80 + (50 - 20) + 20
+    const second = 400 + 100 + 90 + (80 - 10) + 10
+    expect(first + second).toBe(1_200)
+    const ended = observed.events.find((event) => event.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({
+      billedTokens: first + second,
+      billedTokensSpent: first + second,
+      attempts: 2,
+      lcm: { billedTokens: first + second, attempts: 2 },
+    })
+    expect(ended.metadata?.reason).toBeUndefined()
+    expect((ended.metadata as Record<string, unknown>).lcm).not.toHaveProperty("reason")
+    expect((ended.metadata as Record<string, unknown>).digest).toBeDefined()
+  }),
+)
+
+it.effect("T3-M1: empty compaction aligns prefixRewrittenAtCompaction in status and event", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 45, summaryTokens: 60, condenseFanIn: 2 })
+    yield* SessionCompaction.Service.use((compaction) =>
+      compaction.transform((editor) => editor.configure({ keep: 10 })),
+    )
+    const sessionID = Session.ID.make("ses_lcm_empty_epoch")
+    const session = yield* insertSession(sessionID)
+    const pair = (index: number) => [
+      textUser(`EMPTY-EPOCH-${index}-USER ` + "u".repeat(50)),
+      textAssistant(`EMPTY-EPOCH-${index}-ANSWER ` + "a".repeat(50)),
+    ]
+    const first = [0, 1].flatMap(pair)
+    yield* storeMessages(sessionID, first)
+    const lcm = yield* SessionLcm.Service
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+
+    const firstInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: firstInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, first), inputID: firstInput }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect((yield* SessionLcm.readDocument(sessionID)).doc.prefixRewrittenAtCompaction).toBe(false)
+
+    const extra = [2, 3].flatMap(pair)
+    yield* storeMessages(sessionID, extra)
+    const secondMessages = [...first, ...extra]
+    const secondInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: secondInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, secondMessages), inputID: secondInput }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect((yield* SessionLcm.readDocument(sessionID)).doc.prefixRewrittenAtCompaction).toBe(true)
+
+    const thirdInput = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: thirdInput }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, secondMessages), inputID: thirdInput }),
+      ),
+    ).toEqual({ status: "completed" })
+    const thirdEnded = observed.events.filter((event) => event.type === SessionEvent.Compaction.Ended.type).at(-1)!
+    expect(thirdEnded.metadata?.prefixRewrittenAtCompaction).toBe(false)
+    expect((yield* SessionLcm.readDocument(sessionID)).doc.prefixRewrittenAtCompaction).toBe(false)
+    expect((yield* lcm.status(sessionID, secondMessages, 10)).metrics.prefixRewrittenAtCompaction).toBe(false)
   }),
 )

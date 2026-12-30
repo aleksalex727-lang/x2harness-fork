@@ -234,6 +234,7 @@ describe("SessionLcm.resolveConfig", () => {
       degradedStopShare: 0.25,
       degradedStopConsecutive: 2,
       contextScaffoldTokens: 20_565,
+      maxBilledTokens: 175_000,
     })
     expect("keepTokens" in resolved.config).toBe(false)
   })
@@ -293,6 +294,9 @@ describe("SessionLcm.resolveConfig", () => {
       ["degradedStopShare", 2],
       ["degradedStopConsecutive", 0],
       ["contextScaffoldTokens", -1],
+      ["maxBilledTokens", 0],
+      ["maxBilledTokens", -1],
+      ["maxBilledTokens", 1.5],
     ]
     for (const [option, value] of cases) {
       const settings = { ...SessionLcm.DEFAULT_SETTINGS, engine: "lcm" as const, [option]: value }
@@ -330,6 +334,7 @@ describe("SessionLcm.resolveConfig properties", () => {
       "degradedWindow",
       "degradedStopShare",
       "degradedStopConsecutive",
+      "maxBilledTokens",
     ]
     let seed = 7
     const next = () => {
@@ -402,6 +407,7 @@ describe("ConfigObservers.lcm", () => {
             degradedStopShare: 0.3,
             degradedStopConsecutive: 3,
             contextScaffoldTokens: 12_000,
+            maxBilledTokens: 90_000,
           },
         }),
       ])
@@ -426,6 +432,7 @@ describe("ConfigObservers.lcm", () => {
           degradedStopShare: 0.3,
           degradedStopConsecutive: 3,
           contextScaffoldTokens: 12_000,
+          maxBilledTokens: 90_000,
         },
       })
     }),
