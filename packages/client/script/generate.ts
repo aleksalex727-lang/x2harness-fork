@@ -46,6 +46,7 @@ import { AbsolutePath, RelativePath } from "@opencode/schema/schema"
 import { Session } from "@opencode/schema/session"
 import { SessionAsset } from "@opencode/schema/session-asset"
 import { SessionContextUsage } from "@opencode/schema/session-context-usage"
+import { SessionLcmState } from "@opencode/schema/session-lcm"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { SessionInbox } from "@opencode/schema/session-inbox"
 import { Shell } from "@opencode/schema/shell"
@@ -108,6 +109,7 @@ const effectTypeReferences = [
   ...namespaceTypes("Session", "@opencode/schema/session", Session),
   ...namespaceTypes("SessionAsset", "@opencode/schema/session-asset", SessionAsset),
   ...namespaceTypes("SessionContextUsage", "@opencode/schema/session-context-usage", SessionContextUsage),
+  ...namespaceTypes("SessionLcmState", "@opencode/schema/session-lcm", SessionLcmState),
   ...namespaceTypes("SessionMessage", "@opencode/schema/session-message", SessionMessage),
   ...namespaceTypes("SessionInbox", "@opencode/schema/session-inbox", SessionInbox),
   ...namespaceTypes("Shell", "@opencode/schema/shell", Shell),

@@ -6,7 +6,7 @@ import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
 import { and, desc, eq } from "drizzle-orm"
 import { Project } from "./project.js"
-import { Model } from "@opencode/schema/model"
+import { Model } from "@opencode/core/model"
 import { Location } from "./location.js"
 import type { FileSystem } from "./filesystem.js"
 import { SessionMessage } from "./session/message.js"
@@ -76,6 +76,7 @@ import { Environments } from "./environments.js"
 import { SessionCwd } from "./session/cwd.js"
 import { SessionEnvironment } from "./session/environment.js"
 import { InstructionEntry } from "./session/instruction-entry.js"
+import { SessionLcm } from "./session/lcm.js"
 
 // get project -> project.locations
 //
@@ -496,8 +497,21 @@ const layer = Layer.effect(
         return stored?.sessionID === input.sessionID ? stored.message : undefined
       }),
       context: Effect.fn("Session.context")(function* (sessionID) {
-        yield* result.get(sessionID)
-        return yield* store.context(sessionID)
+        const info = yield* result.get(sessionID)
+        const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+        const resolved = lcm ? yield* lcm.resolve(sessionID) : undefined
+        // A provider-native model runs native compaction even under engine=lcm, so `latest` is the
+        // boundary its requests see; `full` would leave LCM out of the native-replayed transcript.
+        const catalog = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
+        const ref = (yield* store.lastModel(sessionID)) ?? info.model
+        const providerNative =
+          ref && catalog
+            ? (yield* catalog.get(ref.providerID, ref.id))?.settings?.compaction?.type === "native"
+            : false
+        return yield* store.context(
+          sessionID,
+          resolved?.ok === true && resolved.engine === "lcm" && !providerNative ? "full" : "latest",
+        )
       }),
       diff: Effect.fn("Session.diff")(function* (input) {
         const session = yield* result.get(input.sessionID)

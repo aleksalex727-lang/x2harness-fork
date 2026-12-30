@@ -99,6 +99,14 @@ export type SessionInboxSyntheticPayload = { text: string; description?: string;
 
 export type SessionInboxCompactionPayload = {}
 
+export type SessionLcmStateEngine = "native" | "lcm" | "shadow"
+
+export type SessionLcmStateNodeID = string
+
+export type SessionLcmStateNodeKind = "leaf" | "condensed"
+
+export type SessionLcmStateModelRef = { providerID: string; id: string }
+
 export type ShellID = string
 
 export type CredentialID = string
@@ -522,6 +530,8 @@ export type McpProtocol = "legacy" | "auto" | "2026-07-28"
 
 export type ConfigCompactionPercent = string
 
+export type ConfigCompactionEngine = "native" | "lcm" | "shadow"
+
 export type ConfigWorktree = { directory: string }
 
 export type ConfigProviderDiscoveryFormat = "openai" | "openrouter" | "litellm"
@@ -682,6 +692,19 @@ export type SessionInboxCompaction = {
   type: "compaction"
   payload: SessionInboxCompactionPayload
   delivery: SessionInboxDelivery
+}
+
+export type SessionLcmStateNodeView = {
+  id: SessionLcmStateNodeID
+  kind: SessionLcmStateNodeKind
+  messageIds: Array<string>
+  childIds: Array<SessionLcmStateNodeID>
+  summary: string
+  tokens: number
+  level: number
+  degraded: boolean
+  model?: SessionLcmStateModelRef
+  createdAt: number
 }
 
 export type SessionMessageShell = {
@@ -1522,6 +1545,23 @@ export type SessionInboxUserPayload1 = {
   agents?: Array<PromptAgentAttachment>
   skills?: Array<PromptSkillAttachment>
   metadata?: { [x: string]: any }
+}
+
+export type SessionLcmStateStatus = {
+  engine: SessionLcmStateEngine
+  configuredEngine: SessionLcmStateEngine
+  manualOnly: boolean
+  roots: Array<SessionLcmStateNodeView>
+  nodes: Array<SessionLcmStateNodeView>
+  tokensEstimated: number
+  degraded: { total: number; window: number; share: number; consecutive: number; stop: boolean }
+  metrics: {
+    compactions: number
+    degradedCount: number
+    expandCalls: number
+    expandHits: number
+    shadowTokensUsed: number
+  }
 }
 
 export type SessionMessageToolStateCompleted = {
@@ -3056,6 +3096,20 @@ export type ConfigEntry =
           background?: boolean
           keep?: { tokens?: number }
           buffer?: ConfigCompactionPercent | number
+          engine?: ConfigCompactionEngine
+          lcm?: {
+            chunkTokens?: number
+            summaryTokens?: number
+            condenseFanIn?: number
+            softRatio?: number
+            maxExpandChars?: number
+            summarizeTimeoutMs?: number
+            shadowBudgetTokens?: number
+            headlessOnDegraded?: "continue" | "fail"
+            degradedWindow?: number
+            degradedStopShare?: number
+            degradedStopConsecutive?: number
+          }
         }
         skills?: Array<string>
         commands?: {
@@ -4237,6 +4291,14 @@ export type SessionRevertClearOutput = void
 export type SessionRevertCommitInput = { readonly sessionID: string }
 
 export type SessionRevertCommitOutput = void
+
+export type SessionLcmGetInput = { readonly sessionID: string }
+
+export type SessionLcmGetOutput = { data: SessionLcmStateStatus }["data"]
+
+export type SessionLcmResetInput = { readonly sessionID: string }
+
+export type SessionLcmResetOutput = void
 
 export type SessionContextInput = { readonly sessionID: string }
 

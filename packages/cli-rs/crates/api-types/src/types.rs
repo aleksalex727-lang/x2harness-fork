@@ -1176,6 +1176,103 @@ pub struct SessionRevertCommitInput {
     pub session_id: SessionID,
 }
 
+/// Input of `Client::session_lcm_get`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionLcmGetInput {
+    pub session_id: SessionID,
+}
+
+literal_enum! {
+/// `SessionLcmState.Engine`
+SessionLcmStateEngine {
+    Native => "native",
+    Lcm => "lcm",
+    Shadow => "shadow",
+}
+}
+
+string_type!(SessionLcmStateNodeID, "`SessionLcmState.NodeID`");
+
+literal_enum! {
+/// `SessionLcmState.NodeKind`
+SessionLcmStateNodeKind {
+    Leaf => "leaf",
+    Condensed => "condensed",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionLcmStateModelRef {
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionLcmStateNodeView {
+    pub id: SessionLcmStateNodeID,
+    pub kind: SessionLcmStateNodeKind,
+    #[serde(rename = "messageIds")]
+    pub message_ids: Vec<String>,
+    #[serde(rename = "childIds")]
+    pub child_ids: Vec<SessionLcmStateNodeID>,
+    pub summary: String,
+    pub tokens: i64,
+    pub level: i64,
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<SessionLcmStateModelRef>,
+    #[serde(rename = "createdAt")]
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionLcmStateStatusDegraded {
+    pub total: i64,
+    pub window: i64,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub share: f64,
+    pub consecutive: i64,
+    pub stop: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionLcmStateStatusMetrics {
+    pub compactions: i64,
+    #[serde(rename = "degradedCount")]
+    pub degraded_count: i64,
+    #[serde(rename = "expandCalls")]
+    pub expand_calls: i64,
+    #[serde(rename = "expandHits")]
+    pub expand_hits: i64,
+    #[serde(rename = "shadowTokensUsed")]
+    pub shadow_tokens_used: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionLcmStateStatus {
+    pub engine: SessionLcmStateEngine,
+    #[serde(rename = "configuredEngine")]
+    pub configured_engine: SessionLcmStateEngine,
+    #[serde(rename = "manualOnly")]
+    pub manual_only: bool,
+    pub roots: Vec<SessionLcmStateNodeView>,
+    pub nodes: Vec<SessionLcmStateNodeView>,
+    #[serde(rename = "tokensEstimated")]
+    pub tokens_estimated: i64,
+    pub degraded: SessionLcmStateStatusDegraded,
+    pub metrics: SessionLcmStateStatusMetrics,
+}
+
+/// Output of `Client::session_lcm_get`.
+pub type SessionLcmGetOutput = SessionLcmStateStatus;
+
+/// Input of `Client::session_lcm_reset`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionLcmResetInput {
+    pub session_id: SessionID,
+}
+
 /// Input of `Client::session_context`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionContextInput {
@@ -14213,6 +14310,58 @@ impl ConfigEntryDocumentInfoCompactionBuffer {
     }
 }
 
+literal_enum! {
+/// `Config.Compaction.Engine`
+ConfigCompactionEngine {
+    Native => "native",
+    Lcm => "lcm",
+    Shadow => "shadow",
+}
+}
+
+literal_enum! {
+ConfigEntryDocumentInfoCompactionLcmHeadlessOnDegraded {
+    Continue => "continue",
+    Fail => "fail",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ConfigEntryDocumentInfoCompactionLcm {
+    #[serde(rename = "chunkTokens", default, skip_serializing_if = "Option::is_none")]
+    pub chunk_tokens: Option<i64>,
+    #[serde(rename = "summaryTokens", default, skip_serializing_if = "Option::is_none")]
+    pub summary_tokens: Option<i64>,
+    #[serde(rename = "condenseFanIn", default, skip_serializing_if = "Option::is_none")]
+    pub condense_fan_in: Option<i64>,
+    #[serde(
+        rename = "softRatio",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub soft_ratio: Option<f64>,
+    #[serde(rename = "maxExpandChars", default, skip_serializing_if = "Option::is_none")]
+    pub max_expand_chars: Option<i64>,
+    #[serde(rename = "summarizeTimeoutMs", default, skip_serializing_if = "Option::is_none")]
+    pub summarize_timeout_ms: Option<i64>,
+    #[serde(rename = "shadowBudgetTokens", default, skip_serializing_if = "Option::is_none")]
+    pub shadow_budget_tokens: Option<i64>,
+    #[serde(rename = "headlessOnDegraded", default, skip_serializing_if = "Option::is_none")]
+    pub headless_on_degraded: Option<ConfigEntryDocumentInfoCompactionLcmHeadlessOnDegraded>,
+    #[serde(rename = "degradedWindow", default, skip_serializing_if = "Option::is_none")]
+    pub degraded_window: Option<i64>,
+    #[serde(
+        rename = "degradedStopShare",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub degraded_stop_share: Option<f64>,
+    #[serde(rename = "degradedStopConsecutive", default, skip_serializing_if = "Option::is_none")]
+    pub degraded_stop_consecutive: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ConfigEntryDocumentInfoCompaction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14223,6 +14372,10 @@ pub struct ConfigEntryDocumentInfoCompaction {
     pub keep: Option<ConfigEntryDocumentInfoCompactionKeep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer: Option<ConfigEntryDocumentInfoCompactionBuffer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<ConfigCompactionEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lcm: Option<ConfigEntryDocumentInfoCompactionLcm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

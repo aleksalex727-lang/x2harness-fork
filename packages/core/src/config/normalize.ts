@@ -443,6 +443,33 @@ function normalizeCompaction(
     : undefined
   const buffer = prefer(legacyBuffer, nativeBuffer, ["compaction", "buffer"], diagnostics)
   if (buffer !== undefined) result.buffer = buffer
+  if (own(input.compaction, "engine")) {
+    const engine = decodeEncoded(
+      ConfigCompaction.Info.fields.engine,
+      input.compaction.engine,
+      ["compaction", "engine"],
+      diagnostics,
+    )
+    if (engine !== undefined) result.engine = engine
+  }
+  if (own(input.compaction, "lcm")) {
+    const raw = input.compaction.lcm
+    if (!isRecord(raw)) {
+      invalid(["compaction", "lcm"], diagnostics)
+    } else {
+      const lcm: Record<string, unknown> = {}
+      Object.entries(ConfigCompaction.Lcm.fields).forEach(([key, schema]) => {
+        if (!own(raw, key)) return
+        const decoded = decodeEncoded(schema, raw[key], ["compaction", "lcm", key], diagnostics)
+        if (decoded !== undefined) lcm[key] = decoded
+      })
+      Object.keys(raw).forEach((key) => {
+        if (!Object.hasOwn(ConfigCompaction.Lcm.fields, key))
+          diagnostics.push({ kind: "unsupported", path: ["compaction", "lcm", key], message: "omitted unknown setting" })
+      })
+      if (Object.keys(lcm).length) result.lcm = lcm
+    }
+  }
   if (Object.keys(result).length || !Object.keys(input.compaction).length) encoded.compaction = result
 }
 

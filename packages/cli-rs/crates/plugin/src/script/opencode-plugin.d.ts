@@ -1358,6 +1358,8 @@ declare module "opencode:plugin" {
     subtask?: boolean
   }
 
+  export type ConfigCompactionEngine = "native" | "lcm" | "shadow"
+
   export type ConfigCompactionPercent = string
 
   export type ConfigDirectoryEncoded = {
@@ -1460,6 +1462,20 @@ declare module "opencode:plugin" {
         tokens?: number
       }
       buffer?: ConfigCompactionPercent | number
+      engine?: ConfigCompactionEngine
+      lcm?: {
+        chunkTokens?: number
+        summaryTokens?: number
+        condenseFanIn?: number
+        softRatio?: number
+        maxExpandChars?: number
+        summarizeTimeoutMs?: number
+        shadowBudgetTokens?: number
+        headlessOnDegraded?: "continue" | "fail"
+        degradedWindow?: number
+        degradedStopShare?: number
+        degradedStopConsecutive?: number
+      }
     }
     skills?: string[]
     commands?: Record<string, ConfigCommandEncoded>
@@ -3713,6 +3729,53 @@ declare module "opencode:plugin" {
 
   export type SessionInterruptResponse = {
     interrupted: boolean
+  }
+
+  export type SessionLcmStateEngine = "native" | "lcm" | "shadow"
+
+  export type SessionLcmStateModelRef = {
+    providerID: string
+    id: string
+  }
+
+  export type SessionLcmStateNodeID = string
+
+  export type SessionLcmStateNodeKind = "leaf" | "condensed"
+
+  export type SessionLcmStateNodeView = {
+    id: SessionLcmStateNodeID
+    kind: SessionLcmStateNodeKind
+    messageIds: string[]
+    childIds: SessionLcmStateNodeID[]
+    summary: string
+    tokens: number
+    level: number
+    degraded: boolean
+    model?: SessionLcmStateModelRef
+    createdAt: number
+  }
+
+  export type SessionLcmStateStatus = {
+    engine: SessionLcmStateEngine
+    configuredEngine: SessionLcmStateEngine
+    manualOnly: boolean
+    roots: SessionLcmStateNodeView[]
+    nodes: SessionLcmStateNodeView[]
+    tokensEstimated: number
+    degraded: {
+      total: number
+      window: number
+      share: number
+      consecutive: number
+      stop: boolean
+    }
+    metrics: {
+      compactions: number
+      degradedCount: number
+      expandCalls: number
+      expandHits: number
+      shadowTokensUsed: number
+    }
   }
 
   export type SessionMessageAgentSelected = {
@@ -5988,6 +6051,14 @@ declare module "opencode:plugin" {
         sessionID: string
         resume?: boolean
       }) => Promise<SessionInterruptResponse>
+      lcm: {
+        get: (input: {
+          sessionID: string
+        }) => Promise<SessionLcmStateStatus>
+        reset: (input: {
+          sessionID: string
+        }) => Promise<void>
+      }
       list: (input?: {
         limit?: number
         order?: "asc" | "desc"

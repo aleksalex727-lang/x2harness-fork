@@ -35,6 +35,7 @@ import {
 import { SessionContext } from "./context.js"
 import { SessionErrors } from "./error.js"
 import { SessionHistory } from "./history.js"
+import { SessionLcm } from "./lcm.js"
 import { SessionMessage } from "./message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
@@ -831,6 +832,7 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     byS,
     eq(SessionMessageTable.type, "compaction"),
     sql`json_extract(${SessionMessageTable.data}, '$.status') = 'completed'`,
+    sql`coalesce(json_extract(${SessionMessageTable.data}, '$.metadata.lcm'), 0) = 0`,
   )
   const maxRow = yield* db
     .select({ maxSeq: sql<number | null>`max(${SessionMessageTable.seq})` })
@@ -926,7 +928,30 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     includeText,
     paths,
   )
-  const items = projectMessages(visible, model ?? FALLBACK_MODEL, toolBlobs, paths)
+  const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+  const resolved = lcm ? yield* lcm.resolve(sessionID) : undefined
+  const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
+  const catalog = Option.getOrUndefined(yield* Effect.serviceOption(Model.Service))
+  const providerNative =
+    model && catalog
+      ? (yield* catalog.get(model.providerID, model.id))?.settings?.compaction?.type === "native"
+      : false
+  const rendered =
+    lcm && resolved?.ok === true && resolved.engine === "lcm" && !providerNative
+      ? (yield* lcm.render(
+          sessionID,
+          visible.map((e) => stubMsg(e.message)),
+          compaction?.keepTokens() ?? SessionLcm.DEFAULT_KEEP_TOKENS,
+        )).messages
+      : undefined
+  const items = projectMessages(
+    rendered
+      ? rendered.map((message, index) => ({ seq: visible[index]?.seq ?? 0, message }))
+      : visible,
+    model ?? FALLBACK_MODEL,
+    toolBlobs,
+    paths,
+  )
   const lastStep = items.findLast((e): e is StepEvent => e.kind === "step")
   return {
     sessionID,

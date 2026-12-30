@@ -1,0 +1,98 @@
+export * as SessionLcmState from "./session-lcm.js"
+
+import { Schema } from "effect"
+import { NonNegativeInt, optional } from "./schema.js"
+
+export const Engine = Schema.Literals(["native", "lcm", "shadow"]).annotate({
+  identifier: "SessionLcmState.Engine",
+})
+export type Engine = typeof Engine.Type
+
+export const Mode = Schema.Literals(["active", "native", "manual"]).annotate({
+  identifier: "SessionLcmState.Mode",
+})
+export type Mode = typeof Mode.Type
+
+export const HeadlessOnDegraded = Schema.Literals(["continue", "fail"]).annotate({
+  identifier: "SessionLcmState.HeadlessOnDegraded",
+})
+export type HeadlessOnDegraded = typeof HeadlessOnDegraded.Type
+
+export const NodeKind = Schema.Literals(["leaf", "condensed"]).annotate({
+  identifier: "SessionLcmState.NodeKind",
+})
+export type NodeKind = typeof NodeKind.Type
+
+export const NodeID = Schema.String.check(Schema.isPattern(/^s[1-9]\d*$/u)).annotate({
+  identifier: "SessionLcmState.NodeID",
+})
+export type NodeID = typeof NodeID.Type
+
+export const ModelRef = Schema.Struct({
+  providerID: Schema.String,
+  id: Schema.String,
+}).annotate({ identifier: "SessionLcmState.ModelRef" })
+export interface ModelRef extends Schema.Schema.Type<typeof ModelRef> {}
+
+export const Level = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
+export const Version = Schema.Literal(1)
+
+export const Node = Schema.Struct({
+  kind: NodeKind,
+  messageIds: Schema.Array(Schema.String),
+  childIds: Schema.Array(NodeID),
+  summary: Schema.String,
+  tokens: NonNegativeInt,
+  level: Level,
+  degraded: Schema.Boolean,
+  model: ModelRef.pipe(optional),
+  createdAt: NonNegativeInt,
+}).annotate({ identifier: "SessionLcmState.Node" })
+export interface Node extends Schema.Schema.Type<typeof Node> {}
+
+export const Document = Schema.Struct({
+  version: Version,
+  rev: NonNegativeInt,
+  nextId: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  nodes: Schema.Record(NodeID, Node),
+  roots: Schema.Array(NodeID),
+}).annotate({ identifier: "SessionLcmState.Document" })
+export interface Document extends Schema.Schema.Type<typeof Document> {}
+
+export const Control = Schema.Struct({
+  version: Version,
+  mode: Mode.pipe(optional),
+  degradedAckSeq: NonNegativeInt.pipe(optional),
+  maxNodeId: NonNegativeInt,
+  shadowTokensUsed: NonNegativeInt.pipe(optional),
+}).annotate({ identifier: "SessionLcmState.Control" })
+export interface Control extends Schema.Schema.Type<typeof Control> {}
+
+export const NodeView = Schema.Struct({ id: NodeID, ...Node.fields }).annotate({
+  identifier: "SessionLcmState.NodeView",
+})
+export interface NodeView extends Schema.Schema.Type<typeof NodeView> {}
+
+export const Status = Schema.Struct({
+  engine: Engine,
+  configuredEngine: Engine,
+  manualOnly: Schema.Boolean,
+  roots: Schema.Array(NodeView),
+  nodes: Schema.Array(NodeView),
+  tokensEstimated: NonNegativeInt,
+  degraded: Schema.Struct({
+    total: NonNegativeInt,
+    window: NonNegativeInt,
+    share: Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 })),
+    consecutive: NonNegativeInt,
+    stop: Schema.Boolean,
+  }),
+  metrics: Schema.Struct({
+    compactions: NonNegativeInt,
+    degradedCount: NonNegativeInt,
+    expandCalls: NonNegativeInt,
+    expandHits: NonNegativeInt,
+    shadowTokensUsed: NonNegativeInt,
+  }),
+}).annotate({ identifier: "SessionLcmState.Status" })
+export interface Status extends Schema.Schema.Type<typeof Status> {}

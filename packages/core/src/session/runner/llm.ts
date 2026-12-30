@@ -14,6 +14,7 @@ import { Environments } from "../../environments.js"
 import { SessionCwd } from "../cwd.js"
 import { InstructionState } from "../instruction-state.js"
 import { SessionCompaction } from "../compaction.js"
+import { SessionLcm } from "../lcm.js"
 import { CodeModeRepl } from "../../codemode/repl.js"
 import { SessionContext } from "../context.js"
 import { SessionEvent } from "../event.js"
@@ -622,6 +623,7 @@ export const node = makeLocationNode({
     SessionStore.node,
     SessionInbox.node,
     SessionCompaction.node,
+    SessionLcm.node,
     Plugin.node,
     PluginHooks.node,
     Job.node,

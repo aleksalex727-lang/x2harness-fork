@@ -3,7 +3,7 @@ export * as SessionContext from "./context.js"
 import type { Message } from "@opencode/ai/effect"
 import { Model } from "../model.js"
 import { Permission } from "../permission.js"
-import { Context, Effect, Layer } from "effect"
+import { Context, Effect, Layer, Option } from "effect"
 import { Agent } from "../agent.js"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { CodeModeAgents } from "../codemode/agents.js"
@@ -34,11 +34,13 @@ import { SkillInstructions } from "../skill/instructions.js"
 import { Tool } from "../tool.js"
 import { modelTools } from "../tool/model-policy.js"
 import { WebSearch } from "../websearch.js"
+import { SessionCompaction } from "./compaction.js"
 import { SessionCwd } from "./cwd.js"
 import { SessionCwdInstructions } from "./cwd-instructions.js"
 import { AgentNotFoundError } from "./error.js"
 import { SessionHistory } from "./history.js"
 import { InstructionEntry } from "./instruction-entry.js"
+import { SessionLcm } from "./lcm.js"
 import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -234,6 +236,15 @@ const layer = Layer.effect(
         !Permission.Policy.isActionDenied(policy, "subagent") &&
         (yield* SubagentDepth.reached(session, store, config)) === undefined
       if (!delegate) available.hidden.add("subagent")
+      const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+      const nativeModel =
+        policyModel !== undefined && "settings" in policyModel && policyModel.settings?.compaction?.type === "native"
+      const lcmToolsVisible = lcm !== undefined && (yield* lcm.toolsVisible(session.id, nativeModel))
+      if (!lcmToolsVisible) {
+        available.hidden.add("lcm_grep")
+        available.hidden.add("lcm_describe")
+        available.hidden.add("lcm_expand")
+      }
       const tools = yield* registry.snapshot(policy, {
         mode,
         services,
@@ -298,8 +309,30 @@ const layer = Layer.effect(
       instructions?: Instructions.List,
     ) {
       const model = yield* resolveModel(session, { kind: "primary", agent: agent.id })
-      const history = yield* SessionHistory.entriesForRunner(db, session.id, instructions, model)
-      const messages = history.entries.map((entry) => entry.message)
+      const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+      const resolved = lcm ? yield* lcm.resolve(session.id) : undefined
+      const lcmActive =
+        lcm !== undefined &&
+        resolved?.ok === true &&
+        resolved.engine === "lcm" &&
+        model.compaction?.type !== "native"
+      const history = yield* SessionHistory.entriesForRunner(
+        db,
+        session.id,
+        instructions,
+        lcmActive ? "full" : model,
+      )
+      let messages = history.entries
+        .map((entry) => entry.message)
+        .filter((message) => !lcmActive || message.type !== "compaction")
+      if (lcmActive && lcm) {
+        const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
+        messages = (yield* lcm.render(
+          session.id,
+          messages,
+          compaction?.keepTokens() ?? SessionLcm.DEFAULT_KEEP_TOKENS,
+        )).messages
+      }
       return { model, initial: history.initial, messages, attachmentPaths: yield* attachmentPaths(messages) }
     })
 
@@ -368,6 +401,7 @@ export const node = makeLocationNode({
     McpTool.node,
     ReferenceInstructions.node,
     SessionCwdInstructions.node,
+    SessionLcm.node,
     SessionRunnerModel.node,
     SessionModelRequest.node,
     SessionStore.node,

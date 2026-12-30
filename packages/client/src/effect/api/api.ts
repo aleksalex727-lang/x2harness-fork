@@ -13,6 +13,7 @@ import type { SessionMessage } from "@opencode/schema/session-message"
 import type { SessionInbox } from "@opencode/schema/session-inbox"
 import type { PromptInput } from "@opencode/schema/prompt-input"
 import type { AgentAttachment } from "@opencode/schema/prompt"
+import type { SessionLcmState } from "@opencode/schema/session-lcm"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import type { Money } from "@opencode/schema/money"
 import type { Form } from "@opencode/schema/form"
@@ -292,6 +293,16 @@ export type SessionRevertCommitOperation<E = never> = (
   input: SessionRevertCommitInput,
 ) => Effect.Effect<SessionRevertCommitOutput, E>
 
+export type SessionLcmGetInput = { readonly sessionID: Session.ID }
+export type SessionLcmGetOutput = SessionLcmState.Status
+export type SessionLcmGetOperation<E = never> = (input: SessionLcmGetInput) => Effect.Effect<SessionLcmGetOutput, E>
+
+export type SessionLcmResetInput = { readonly sessionID: Session.ID }
+export type SessionLcmResetOutput = void
+export type SessionLcmResetOperation<E = never> = (
+  input: SessionLcmResetInput,
+) => Effect.Effect<SessionLcmResetOutput, E>
+
 export type SessionContextInput = { readonly sessionID: Session.ID }
 export type SessionContextOutput = ReadonlyArray<SessionMessage.Info>
 export type SessionContextOperation<E = never> = (input: SessionContextInput) => Effect.Effect<SessionContextOutput, E>
@@ -441,6 +452,7 @@ export interface SessionApi<E = never> {
     readonly clear: SessionRevertClearOperation<E>
     readonly commit: SessionRevertCommitOperation<E>
   }
+  readonly lcm: { readonly get: SessionLcmGetOperation<E>; readonly reset: SessionLcmResetOperation<E> }
   readonly context: SessionContextOperation<E>
   readonly diff: SessionDiffOperation<E>
   readonly inbox: {

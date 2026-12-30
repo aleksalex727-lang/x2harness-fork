@@ -53,6 +53,10 @@ import type {
   SessionRevertClearOutput,
   SessionRevertCommitInput,
   SessionRevertCommitOutput,
+  SessionLcmGetInput,
+  SessionLcmGetOutput,
+  SessionLcmResetInput,
+  SessionLcmResetOutput,
   SessionContextInput,
   SessionContextOutput,
   SessionDiffInput,
@@ -941,6 +945,30 @@ export function make(options: ClientOptions) {
               path: `/api/session/${encodeURIComponent(input.sessionID)}/revert/commit`,
               successStatus: 204,
               declaredStatuses: [400, 401, 404, 409],
+              empty: true,
+            },
+            requestOptions,
+          ),
+      },
+      lcm: {
+        get: (input: SessionLcmGetInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: SessionLcmGetOutput }>(
+            {
+              method: "GET",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/lcm`,
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        reset: (input: SessionLcmResetInput, requestOptions?: RequestOptions) =>
+          request<SessionLcmResetOutput>(
+            {
+              method: "DELETE",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/lcm`,
+              successStatus: 204,
+              declaredStatuses: [400, 401, 404, 500],
               empty: true,
             },
             requestOptions,

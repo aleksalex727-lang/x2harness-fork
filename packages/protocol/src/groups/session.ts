@@ -4,6 +4,7 @@ import { PromptInput } from "@opencode/schema/prompt-input"
 import { Session } from "@opencode/schema/session"
 import { SessionAsset } from "@opencode/schema/session-asset"
 import { SessionContextUsage } from "@opencode/schema/session-context-usage"
+import { SessionLcmState } from "@opencode/schema/session-lcm"
 import { SessionStats } from "@opencode/schema/session-stats"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Money } from "@opencode/schema/money"
@@ -663,6 +664,32 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           summary: "List session assets",
           description:
             "Experimental: may change without compatibility guarantees. Behind the session_asset flag; 503 while it is off. List the images, videos, audio files and documents a session's transcript shows, oldest first: user attachments, tool files, documents the read tool read, generated media, files finished replies name that exist, and media files and documents the write tool wrote. Text files, as Markdown, plain text and code, are not listed. Leaves out messages at or after a staged revert. session.asset.added, session.asset.updated and session.asset.removed events keep a listed session current; staging or clearing a revert changes what this returns without them, so list again on session.revert.staged and session.revert.cleared.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.get("session.lcm.get", "/api/session/:sessionID/lcm", {
+        params: { sessionID: Session.ID },
+        success: Schema.Struct({ data: SessionLcmState.Status }),
+        error: [SessionNotFoundError, UnknownError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "session.lcm.get",
+          summary: "Get session LCM status",
+          description: "Read the session's LCM DAG state, estimated tokens and degradation metrics.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.delete("session.lcm.reset", "/api/session/:sessionID/lcm", {
+        params: { sessionID: Session.ID },
+        success: HttpApiSchema.NoContent,
+        error: [SessionNotFoundError, UnknownError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "session.lcm.reset",
+          summary: "Reset session LCM",
+          description: "Clear the session's LCM DAG and switch its control mode to manual.",
         }),
       ),
     )

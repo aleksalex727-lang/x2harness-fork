@@ -199,6 +199,7 @@ export const make = (deps: Deps) => {
       if (info?.status === "running") yield* deps.jobs.unhold(report.recovery.childSessionID)
     })
     yield* Effect.gen(function* () {
+      const degraded = yield* SubagentCompletion.childDegraded(report.recovery.childSessionID)
       const delivered = yield* SubagentCompletion.deliver(
         {
           synthetic: (notice) =>
@@ -219,7 +220,7 @@ export const make = (deps: Deps) => {
         },
         deps.jobs,
         report,
-        { join },
+        { join, degraded },
       ).pipe(
         Effect.as(true),
         // Retain the outbox row: the conflict proves the notification ID is already

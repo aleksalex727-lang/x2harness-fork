@@ -42,6 +42,7 @@ import { QuestionTool } from "../tool/plugin/question.js"
 import { Tool } from "../tool.js"
 import { SessionAffinity } from "./affinity.js"
 import { SessionHookMessage } from "./hook-message.js"
+import { SessionHistory } from "./history.js"
 import { MediaLimit } from "./media-limit.js"
 import { SessionModelTransport } from "./model-transport.js"
 import { SessionRunnerModel } from "./runner/model.js"
@@ -123,7 +124,7 @@ export const replay = (input: History) => {
   return {
     metadataKey,
     // Hooks read each stored message's metadata on the messages built from it; `prepare` strips it before the request.
-    messages: input.messages.flatMap((message) =>
+    messages: input.messages.filter((message) => !SessionHistory.isLcmMarker(message)).flatMap((message) =>
       toLLMMessages([message], input.model.ref, metadataKey, input.attachmentPaths, input.model.credentialID).map(
         (item): SessionHookMessage.RequestMessage =>
           message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
@@ -482,6 +483,7 @@ export const layer = Layer.effect(
     >(kind: SessionRequestKind, input: Input, shape: (draft: SessionRequest, tools: Definitions) => Effect.Effect<S>) {
       const session = input.session
       const model = input.model
+      const messages = input.messages.filter((message) => !SessionHistory.isLcmMarker(message))
       const scope = { sessionID: session.id, agent: input.agent, model: model.ref, kind }
       const tools = input.tools ?? {
         definitions: [],
@@ -505,7 +507,7 @@ export const layer = Layer.effect(
           sessionID: session.id,
           model: model.ref,
           system: input.system,
-          messages: converted ? input.messages.map(SessionHookMessage.toHook) : input.messages,
+          messages: converted ? messages.map(SessionHookMessage.toHook) : messages,
           options:
             kind === "primary"
               ? { maxTokens: outputLimit(model.limit, input.inputTokens, WINDOW_HEADROOM) }
@@ -555,7 +557,7 @@ export const layer = Layer.effect(
         messages: boundMedia(
           unsupportedParts(
             // Strip the stored metadata hooks could read, so it never reaches the provider.
-            (converted ? shaped.messages.map(SessionHookMessage.fromHook) : input.messages).map((message) => {
+            (converted ? shaped.messages.map(SessionHookMessage.fromHook) : messages).map((message) => {
               const { metadata, ...rest } = message
               return metadata === undefined ? message : Message.make(rest)
             }),

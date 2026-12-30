@@ -13,7 +13,7 @@ import {
 import type { SessionCompactionResult } from "@opencode/plugin/effect/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Result, Scope, Stream } from "effect"
+import { Cause, Clock, Context, DateTime, Effect, Exit, Fiber, Layer, Option, Result, Scope, Stream } from "effect"
 import { Agent } from "../agent.js"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
@@ -28,7 +28,8 @@ import { SessionCompactionSubagents } from "./compaction-subagents.js"
 import type { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionMessage } from "./message.js"
+import { SessionLcm } from "./lcm.js"
+import { SessionMessage } from "./message.js"
 import { SessionModelRequest } from "./model-request.js"
 import { SessionRunnerModel } from "./runner/model.js"
 import { SessionRunnerRetry } from "./runner/retry.js"
@@ -52,6 +53,21 @@ export type Editor = {
   configure: (settings: Partial<Settings>) => void
 }
 
+const lcmDetails = (
+  result: Pick<
+    SessionLcm.CompactResult,
+    "nodes" | "roots" | "messageIds" | "degraded" | "degradedCount" | "tokensWas" | "tokensBecame"
+  >,
+) => ({
+  nodes: result.nodes ?? [],
+  roots: result.roots ?? [],
+  messageIds: result.messageIds ?? [],
+  degraded: result.degraded ?? false,
+  degradedCount: result.degradedCount ?? 0,
+  tokensWas: result.tokensWas ?? 0,
+  tokensBecame: result.tokensBecame ?? 0,
+})
+
 /** A prompt's size: `measured` is what the provider reported at the latest response, `estimated` is the text since. */
 export type Estimate = { readonly measured: number; readonly estimated: number }
 
@@ -68,6 +84,8 @@ export type Outcome =
   | { readonly status: "failed"; readonly error: SessionError.Error }
 
 export interface Interface extends State.Transformable<Editor> {
+  /** Read-only view of the kept tail budget; consumers rendering LCM context use the same split. */
+  readonly keepTokens: () => number
   readonly compact: (trigger: Trigger) => Effect.Effect<Outcome>
   /**
    * Starts a background summary when the context nears the threshold. Never waits for it. Loads `context` only when
@@ -307,6 +325,19 @@ export const layer = Layer.effect(
     const compact = Effect.fn("SessionCompaction.compact")(function* (trigger: Trigger): Effect.fn.Return<Outcome> {
       const settings = state.get()
       const context = trigger.context
+      const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+      const resolved = lcm ? yield* lcm.resolve(context.session.id) : undefined
+      if (lcm && resolved && context.model.compaction?.type !== "native") {
+        if (!resolved.ok) {
+          yield* Effect.logWarning("LCM config invalid, falling back to native compaction", {
+            sessionID: context.session.id,
+            option: resolved.option,
+          })
+        } else if (resolved.engine === "lcm") {
+          lcmRunning.add(context.session.id)
+          return yield* compactWithLcm(trigger, settings, lcm)
+        }
+      }
 
       // Only the user compacts when automatic compaction is off, overflow included.
       if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
@@ -336,7 +367,7 @@ export const layer = Layer.effect(
         : native
           ? compactNatively(selected, budget, settings.keep)
           : summarize(selected, budget, settings.keep)
-      return yield* compaction.pipe(
+      const outcome = yield* compaction.pipe(
         Effect.matchEffect({
           // A window replays only on the model it is stamped with. One a hook supplied for a summary was not written by
           // the compaction agent's model, so it belongs to the session's model.
@@ -344,7 +375,175 @@ export const layer = Layer.effect(
           onFailure: (failure) => publish(selected, failure),
         }),
       )
+      if (
+        outcome.status === "completed" &&
+        lcm &&
+        resolved?.ok &&
+        resolved.engine === "shadow" &&
+        context.model.compaction?.type !== "native"
+      ) {
+        const shadowSummary = makeSummaryCall(model.context, [])
+        const exit = yield* Effect.exit(
+          lcm.shadow({
+            sessionID: context.session.id,
+            messages: trigger.context.messages,
+            summarize: shadowSummary,
+          }),
+        )
+        if (Exit.isFailure(exit)) yield* Effect.logWarning("LCM shadow failed", { sessionID: context.session.id })
+      }
+      return outcome
     })
+
+    const compactWithLcm = Effect.fnUntraced(function* (
+      trigger: Trigger,
+      settings: Settings,
+      lcm: SessionLcm.Interface,
+    ): Effect.fn.Return<Outcome> {
+      const context = trigger.context
+      const sessionID = context.session.id
+      if (trigger.reason !== "manual" && !settings.auto) return { status: "skipped" }
+      if (
+        trigger.reason === "auto" &&
+        !due(context, calculateCeiling(context.model.limit, settings.buffer), trigger.estimate)
+      )
+        return { status: "skipped" }
+      const model = yield* selectModel(context, settings.buffer, false)
+      const usage: SessionUsage.Recorded[] = []
+      const summarize = makeSummaryCall(model.context, usage)
+      const keepTokens =
+        trigger.reason === "overflow"
+          ? SessionLcm.overflowKeepTokens(context.messages, settings.keep)
+          : settings.keep
+      if (trigger.reason !== "manual")
+        yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "auto" })
+      const result = yield* lcm.compact({
+        sessionID,
+        reason: trigger.reason,
+        keepTokens,
+        model: model.context.model.ref,
+        summarize,
+      })
+      const reason = trigger.reason === "manual" ? "manual" : "auto"
+      const spentUsage = usage.length === 0 ? undefined : usage.reduce((a, b) => SessionUsage.add(a, b))
+      const metadata = {
+        lcm: lcmDetails(result),
+        ...(result.digest ? { digest: result.digest } : {}),
+        ...(result.roots ? { roots: result.roots } : {}),
+        ...(result.nodes ? { nodes: result.nodes } : {}),
+        ...(result.messageIds ? { messageIds: result.messageIds } : {}),
+        ...(result.degraded !== undefined ? { degraded: result.degraded } : {}),
+        ...(result.degradedCount !== undefined ? { degradedCount: result.degradedCount } : {}),
+        ...(result.tokensWas !== undefined ? { tokensWas: result.tokensWas } : {}),
+        ...(result.tokensBecame !== undefined ? { tokensBecame: result.tokensBecame } : {}),
+        ...(result.degradedStop !== undefined ? { degradedStop: result.degradedStop } : {}),
+        ...(result.mode !== undefined ? { mode: result.mode } : {}),
+      }
+      if (result.status === "failed") {
+        const error: SessionError.Error = result.error ?? {
+          type: "compaction.failed",
+          message: `LCM compaction ${result.reason ?? "error"}`,
+        }
+        yield* bus.publish(
+          SessionEvent.Compaction.Failed,
+          {
+            sessionID,
+            reason,
+            inputID: trigger.reason === "manual" ? trigger.inputID : undefined,
+            error,
+            ...spentUsage,
+          },
+          { metadata },
+        )
+        return { status: "failed", error }
+      }
+      if (result.status === "skipped") return { status: "skipped" }
+      yield* bus.publish(
+        SessionEvent.Compaction.Ended,
+        {
+          sessionID,
+          reason,
+          model: model.context.model.ref,
+          credentialID: model.context.model.credentialID,
+          text: result.digest ?? "LCM compacted",
+          ...spentUsage,
+        },
+        { metadata },
+      )
+      return { status: "completed" }
+    })
+
+    /** One L1/L2 summary call over the existing compaction transport, billed once on stream finish. */
+    const makeSummaryCall = (
+      context: SessionContext.Loaded,
+      usage: SessionUsage.Recorded[],
+    ): SessionLcm.SummaryCall =>
+      (input) =>
+        Effect.gen(function* () {
+          const message = SessionMessage.User.make({
+            id: SessionMessage.ID.create(),
+            type: "user",
+            text: input.prompt,
+            time: { created: DateTime.makeUnsafe(0) },
+          })
+          const prepared = yield* prepare(context, [message], input.summaryTokens)
+          const request: LLMRequest = { ...prepared.request, maxTokens: input.summaryTokens }
+          const reply = yield* lcmStream(context, request, prepared, usage)
+          const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)
+          if (!validated.ok) return { ok: false as const, reason: validated.reason }
+          return { ok: true as const, text: validated.text }
+        }).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("LCM summary call failed", { sessionID: context.session.id }).pipe(
+              Effect.as<SessionLcm.SummaryOutcome>({ ok: false, reason: "error" }),
+            ),
+          ),
+        )
+
+    const lcmStream = (
+      context: SessionContext.Loaded,
+      request: LLMRequest,
+      prepared: Pick<SessionModelRequest.Prepared, "options" | "context">,
+      usage: SessionUsage.Recorded[],
+    ) => {
+      const sessionID = context.session.id
+      const unusable = (error: SessionError.Error) => Effect.fail<Failure>({ error })
+      return llm.stream(request, prepared.options).pipe(
+        Stream.provideContext(prepared.context ?? Context.empty()),
+        Stream.runFoldEffect(
+          (): Streamed => ({ text: "" }),
+          (streamed, event): Effect.Effect<Streamed, AIError | Failure> => {
+            if (event.type === "text-delta") return Effect.succeed({ text: streamed.text + event.text })
+            if (event.type !== "finish") return Effect.succeed(streamed)
+            const warning =
+              event.usage === undefined
+                ? Effect.logWarning("LCM summary usage unavailable", { sessionID })
+                : Effect.void
+            return warning.pipe(
+              Effect.andThen(
+                spend(sessionID, SessionUsage.record(event.usage, context.model.cost), (recorded) => {
+                  usage.push(recorded)
+                  addSpent(sessionID, recorded)
+                }),
+              ),
+              Effect.andThen((): Effect.Effect<Streamed, AIError | Failure> => {
+                switch (event.reason) {
+                  case "unknown":
+                  case "error":
+                    return unusable({ type: "compaction.failed", message: "LCM summary generation failed" })
+                  case "length":
+                    return unusable({ type: "compaction.failed", message: "LCM summary reached the output token limit" })
+                  case "content-filter":
+                    return unusable(contentFilterError("LCM summary was blocked by the provider", event.detail))
+                  default:
+                    return Effect.succeed(streamed)
+                }
+              }),
+            )
+          },
+        ),
+      )
+    }
 
     /**
      * Once the context is within `PRECOMPUTE_LEAD` of the ceiling, summarizes everything before the latest response
@@ -362,7 +561,12 @@ export const layer = Layer.effect(
     ) {
       const settings = state.get()
       if (!settings.background || !settings.auto) return
+      const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
       const context = yield* load
+      if (lcm && context.model.compaction?.type !== "native") {
+        const resolved = yield* lcm.resolve(context.session.id)
+        if (resolved.ok && (resolved.engine !== "native" || resolved.manualOnly)) return
+      }
       if (context.model.compaction?.type === "native") return
       // An unknown window has an infinite ceiling, which this never reaches. Past the ceiling it still starts: at the
       // end of a turn, the next prompt then swaps it in instead of waiting for a summary.
@@ -938,6 +1142,7 @@ export const layer = Layer.effect(
      * a background summary keeps its own total until a compaction takes it.
      */
     const spent = new Map<SessionContext.Loaded["session"]["id"], SessionUsage.Recorded>()
+    const lcmRunning = new Set<SessionContext.Loaded["session"]["id"]>()
     const addSpent = (sessionID: SessionContext.Loaded["session"]["id"], usage: SessionUsage.Recorded) => {
       const total = spent.get(sessionID)
       spent.set(sessionID, total ? SessionUsage.add(total, usage) : usage)
@@ -956,6 +1161,7 @@ export const layer = Layer.effect(
     const publish = Effect.fnUntraced(function* (
       trigger: Trigger,
       outcome: Result | Failure,
+      failureMetadata?: Record<string, unknown>,
     ): Effect.fn.Return<Outcome> {
       const context = trigger.context
       const sessionID = context.session.id
@@ -963,13 +1169,17 @@ export const layer = Layer.effect(
       const usage = spent.get(sessionID)
 
       if ("error" in outcome) {
-        yield* bus.publish(SessionEvent.Compaction.Failed, {
-          sessionID,
-          reason,
-          inputID: trigger.reason === "manual" ? trigger.inputID : undefined,
-          error: outcome.error,
-          ...usage,
-        })
+        yield* bus.publish(
+          SessionEvent.Compaction.Failed,
+          {
+            sessionID,
+            reason,
+            inputID: trigger.reason === "manual" ? trigger.inputID : undefined,
+            error: outcome.error,
+            ...usage,
+          },
+          failureMetadata ? { metadata: failureMetadata } : undefined,
+        )
         return { status: "failed", error: outcome.error }
       }
 
@@ -1002,15 +1212,25 @@ export const layer = Layer.effect(
     return Service.of({
       transform: state.transform,
       reload: state.reload,
+      keepTokens: () => state.get().keep,
       // A manual compaction settles through its `/compact` inbox item, which the runner owns.
       compact: (trigger) =>
         compact(trigger).pipe(
           Effect.onInterrupt(() =>
             trigger.reason === "manual"
               ? Effect.void
-              : publish(trigger, { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } }),
+              : publish(
+                  trigger,
+                  { error: { type: "compaction.interrupted", message: "Compaction was interrupted" } },
+                  lcmRunning.has(trigger.context.session.id) ? { lcm: lcmDetails({}) } : undefined,
+                ),
           ),
-          Effect.ensuring(Effect.sync(() => spent.delete(trigger.context.session.id))),
+          Effect.ensuring(
+            Effect.sync(() => {
+              spent.delete(trigger.context.session.id)
+              lcmRunning.delete(trigger.context.session.id)
+            }),
+          ),
         ),
       precompute,
     })

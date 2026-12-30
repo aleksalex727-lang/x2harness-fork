@@ -35,13 +35,15 @@ function withoutEmptyCompatibilityContainers(input: Record<string, unknown>) {
   if (typeof result.compaction === "object" && result.compaction !== null && !Array.isArray(result.compaction)) {
     const compaction = result.compaction as Record<string, unknown>
     const originallyEmpty = !Object.keys(compaction).length
-    if (
-      typeof compaction.keep === "object" &&
-      compaction.keep !== null &&
-      !Array.isArray(compaction.keep) &&
-      !Object.keys(compaction.keep).length
-    )
-      delete compaction.keep
+    for (const key of ["keep", "lcm"]) {
+      if (
+        typeof compaction[key] === "object" &&
+        compaction[key] !== null &&
+        !Array.isArray(compaction[key]) &&
+        !Object.keys(compaction[key]).length
+      )
+        delete compaction[key]
+    }
     if (!originallyEmpty && !Object.keys(compaction).length) delete result.compaction
   }
   // Deprecated experimental policies normalize into top-level policies.

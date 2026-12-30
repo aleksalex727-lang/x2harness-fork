@@ -376,6 +376,20 @@ pub fn session_revert_commit(input: &SessionRevertCommitInput) -> Call<()> {
     call
 }
 
+/// `GET /api/session/:sessionID/lcm` (`lcm.get`)
+pub fn session_lcm_get(input: &SessionLcmGetInput) -> Call<SessionLcmGetOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404, 500]);
+    call.path = format!("/api/session/{}/lcm", call.param(&input.session_id));
+    call
+}
+
+/// `DELETE /api/session/:sessionID/lcm` (`lcm.reset`)
+pub fn session_lcm_reset(input: &SessionLcmResetInput) -> Call<()> {
+    let mut call = Call::new("DELETE", String::new(), Reply::Empty, 204, &[400, 401, 404, 500]);
+    call.path = format!("/api/session/{}/lcm", call.param(&input.session_id));
+    call
+}
+
 /// `GET /api/session/:sessionID/context` (`context`)
 pub fn session_context(input: &SessionContextInput) -> Call<SessionContextOutput> {
     let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404, 500]);
@@ -2746,6 +2760,12 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
         "session.revert.commit" => Some((|| {
             Ok(session_revert_commit(&SessionRevertCommitInput { session_id: field(input, "sessionID")? }).cast())
         })()),
+        "session.lcm.get" => {
+            Some((|| Ok(session_lcm_get(&SessionLcmGetInput { session_id: field(input, "sessionID")? }).cast()))())
+        }
+        "session.lcm.reset" => {
+            Some((|| Ok(session_lcm_reset(&SessionLcmResetInput { session_id: field(input, "sessionID")? }).cast()))())
+        }
         "session.context" => {
             Some((|| Ok(session_context(&SessionContextInput { session_id: field(input, "sessionID")? }).cast()))())
         }

@@ -1,9 +1,10 @@
 export * as SubagentCompletion from "./subagent-completion.js"
 
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
 import type { SessionBackground } from "./background.js"
+import { SessionLcm } from "./lcm.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
 
@@ -73,13 +74,24 @@ export function line(item: RunningBackgroundItem, owner: SessionSchema.ID) {
   return `- subagent (${item.agent}, sessionID: ${item.childSessionID}): ${clean(item.description)}`
 }
 
+/** Whether a child session has degraded LCM summaries, surfaced to its parent in the completion report. */
+export const childDegraded = (childSessionID: SessionSchema.ID) =>
+  Effect.gen(function* () {
+    const lcm = Option.getOrUndefined(yield* Effect.serviceOption(SessionLcm.Service))
+    if (!lcm) return false
+    return yield* lcm.status(childSessionID).pipe(
+      Effect.map((status) => status.degraded.total > 0),
+      Effect.orElseSucceed(() => false),
+    )
+  })
+
 export const deliver = Effect.fnUntraced(function* <E>(
   sessions: SyntheticSession<E>,
   jobs: Pick<Job.Interface, "completeBackground">,
   input: Pick<Job.Info, "status" | "output" | "error" | "notificationID"> & {
     recovery: Extract<Job.Recovery, { kind: "subagent" }>
   },
-  options?: { readonly join?: boolean },
+  options?: { readonly join?: boolean; readonly degraded?: boolean },
 ) {
   if (input.status === "running") return
   const recovery = input.recovery
@@ -99,10 +111,16 @@ export const deliver = Effect.fnUntraced(function* <E>(
     sessionID: recovery.parentSessionID,
     description: recovery.description,
     text: BackgroundResult.render(
-      `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"`,
+      `kind="subagent" sessionID="${recovery.childSessionID}" state="${state}" description="${recovery.description}"${options?.degraded ? ` degraded="true"` : ""}`,
       formatted,
     ),
-    metadata: { source: "subagent", childID: recovery.childSessionID, agent: recovery.agent, state: input.status },
+    metadata: {
+      source: "subagent",
+      childID: recovery.childSessionID,
+      agent: recovery.agent,
+      state: input.status,
+      ...(options?.degraded ? { degraded: true } : {}),
+    },
   })
   if (input.notificationID) yield* jobs.completeBackground(input.notificationID)
 })

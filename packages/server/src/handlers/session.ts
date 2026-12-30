@@ -6,13 +6,15 @@ import { Flag } from "@opencode/core/flag"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Global } from "@opencode/util/global"
+import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContextUsage } from "@opencode/core/session/context-usage"
+import { SessionLcm } from "@opencode/core/session/lcm"
 import { SessionStats } from "@opencode/core/session/stats"
 import { SessionTitle } from "@opencode/core/session/title"
 import { SessionTransfer } from "@opencode/core/session/transfer"
 import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { Form } from "@opencode/core/form"
-import { DateTime, Effect, Stream } from "effect"
+import { DateTime, Effect, Option, Stream } from "effect"
 import { HttpServerResponse } from "effect/http"
 import { HttpApiBuilder, HttpApiSchema } from "effect/http-api"
 import { SessionMediaMessageResponse } from "@opencode/protocol/groups/message"
@@ -52,6 +54,7 @@ function missingForm(id: Form.ID) {
 export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handlers) =>
   Effect.gen(function* () {
     const session = yield* Session.Service
+    const lcm = yield* SessionLcm.Service
     const transfer = yield* SessionTransfer.Service
     const instructions = yield* InstructionEntry.Service
     const instances = yield* Instance.Service
@@ -597,15 +600,36 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
         }),
       )
       .handle(
+        "session.lcm.get",
+        Effect.fnUntraced(function* (ctx) {
+          const info = yield* requireSession(ctx.params.sessionID)
+          return {
+            data: yield* withLiveLocation(
+              info,
+              Effect.gen(function* () {
+                // The tail budget lives in the Location-scoped compaction service; the status must use
+                // the same keepTokens as renderContext and contextUsage rather than LCM's default.
+                const compaction = Option.getOrUndefined(yield* Effect.serviceOption(SessionCompaction.Service))
+                return yield* lcm.status(ctx.params.sessionID, undefined, compaction?.keepTokens())
+              }),
+            ),
+          }
+        }),
+      )
+      .handle(
+        "session.lcm.reset",
+        Effect.fnUntraced(function* (ctx) {
+          const info = yield* requireSession(ctx.params.sessionID)
+          yield* withLiveLocation(info, lcm.reset(ctx.params.sessionID))
+          return HttpApiSchema.NoContent.make()
+        }),
+      )
+      .handle(
         "session.context",
         Effect.fnUntraced(function* (ctx) {
+          const info = yield* requireSession(ctx.params.sessionID)
           return {
-            data: yield* session
-              .context(ctx.params.sessionID)
-              .pipe(
-                Effect.catchTag("Session.NotFoundError", missingSession),
-                Effect.catchTag("Session.MessageDecodeError", failedMessageDecode),
-              ),
+            data: yield* withLiveLocation(info, session.context(ctx.params.sessionID)),
           }
         }),
       )

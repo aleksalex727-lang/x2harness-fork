@@ -59,6 +59,10 @@ import type {
   SessionRevertClearOutput,
   SessionRevertCommitInput,
   SessionRevertCommitOutput,
+  SessionLcmGetInput,
+  SessionLcmGetOutput,
+  SessionLcmResetInput,
+  SessionLcmResetOutput,
   SessionContextInput,
   SessionContextOutput,
   SessionDiffInput,
@@ -699,6 +703,19 @@ const EndpointSessionRevertCommit = (raw: RawClient["server.session"]) => (input
     raw["session.revert.commit"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointSessionLcmGet = (raw: RawClient["server.session"]) => (input: SessionLcmGetInput) =>
+  preserveEffect<SessionLcmGetOutput>()(
+    raw["session.lcm.get"]({ params: { sessionID: input["sessionID"] } }).pipe(
+      Effect.mapError(mapClientError),
+      Effect.map((value) => value.data),
+    ),
+  )
+
+const EndpointSessionLcmReset = (raw: RawClient["server.session"]) => (input: SessionLcmResetInput) =>
+  preserveEffect<SessionLcmResetOutput>()(
+    raw["session.lcm.reset"]({ params: { sessionID: input["sessionID"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
 const EndpointSessionContext = (raw: RawClient["server.session"]) => (input: SessionContextInput) =>
   preserveEffect<SessionContextOutput>()(
     raw["session.context"]({ params: { sessionID: input["sessionID"] } }).pipe(
@@ -851,6 +868,7 @@ const adaptGroupSession = (raw: RawClient["server.session"]) => ({
     clear: EndpointSessionRevertClear(raw),
     commit: EndpointSessionRevertCommit(raw),
   },
+  lcm: { get: EndpointSessionLcmGet(raw), reset: EndpointSessionLcmReset(raw) },
   context: EndpointSessionContext(raw),
   diff: EndpointSessionDiff(raw),
   inbox: {

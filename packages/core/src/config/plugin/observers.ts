@@ -12,6 +12,7 @@ import { Image } from "../../image.js"
 import { Location } from "../../location.js"
 import { AbsolutePath } from "../../schema.js"
 import { SessionCompaction } from "../../session/compaction.js"
+import { SessionLcm } from "../../session/lcm.js"
 import { ShellSelect } from "../../shell/select.js"
 import { Snapshot } from "../../snapshot.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -78,6 +79,42 @@ export const compaction = observer({
           ...(entry.info.compaction.background === undefined ? {} : { background: entry.info.compaction.background }),
           ...(entry.info.compaction.buffer === undefined ? {} : { buffer: entry.info.compaction.buffer }),
           ...(entry.info.compaction.keep?.tokens === undefined ? {} : { keep: entry.info.compaction.keep.tokens }),
+        })
+      }
+    }),
+})
+
+export const lcm = observer({
+  id: "opencode.config.compaction.lcm",
+  service: () => SessionLcm.Service,
+  apply: (lcm, loaded) =>
+    lcm.transform((editor) => {
+      for (const entry of layers(loaded.entries, "compaction")) {
+        if (entry.type !== "document" || !entry.info.compaction) continue
+        const compaction = entry.info.compaction
+        editor.configure({
+          ...(compaction.engine === undefined ? {} : { engine: compaction.engine }),
+          ...(compaction.lcm?.chunkTokens === undefined ? {} : { chunkTokens: compaction.lcm.chunkTokens }),
+          ...(compaction.lcm?.summaryTokens === undefined ? {} : { summaryTokens: compaction.lcm.summaryTokens }),
+          ...(compaction.lcm?.condenseFanIn === undefined ? {} : { condenseFanIn: compaction.lcm.condenseFanIn }),
+          ...(compaction.lcm?.softRatio === undefined ? {} : { softRatio: compaction.lcm.softRatio }),
+          ...(compaction.lcm?.maxExpandChars === undefined ? {} : { maxExpandChars: compaction.lcm.maxExpandChars }),
+          ...(compaction.lcm?.summarizeTimeoutMs === undefined
+            ? {}
+            : { summarizeTimeoutMs: compaction.lcm.summarizeTimeoutMs }),
+          ...(compaction.lcm?.shadowBudgetTokens === undefined
+            ? {}
+            : { shadowBudgetTokens: compaction.lcm.shadowBudgetTokens }),
+          ...(compaction.lcm?.headlessOnDegraded === undefined
+            ? {}
+            : { headlessOnDegraded: compaction.lcm.headlessOnDegraded }),
+          ...(compaction.lcm?.degradedWindow === undefined ? {} : { degradedWindow: compaction.lcm.degradedWindow }),
+          ...(compaction.lcm?.degradedStopShare === undefined
+            ? {}
+            : { degradedStopShare: compaction.lcm.degradedStopShare }),
+          ...(compaction.lcm?.degradedStopConsecutive === undefined
+            ? {}
+            : { degradedStopConsecutive: compaction.lcm.degradedStopConsecutive }),
         })
       }
     }),

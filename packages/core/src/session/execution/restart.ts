@@ -992,6 +992,7 @@ export const layer = (options?: Options) =>
         yield* Effect.gen(function* () {
           const join =
             (recovery.outstanding?.length ?? 0) > 0 ? yield* subagentJoinFor(child ?? recovery.childSessionID) : false
+          const degraded = yield* SubagentCompletion.childDegraded(recovery.childSessionID)
           yield* SubagentCompletion.deliver(
             notices,
             jobs,
@@ -1000,7 +1001,7 @@ export const layer = (options?: Options) =>
               recovery,
               notificationID,
             },
-            { join },
+            { join, degraded },
           )
         }).pipe(
           // A deleted parent owes nothing to the report; clear its row.

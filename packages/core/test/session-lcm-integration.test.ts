@@ -1,0 +1,1295 @@
+import { expect } from "bun:test"
+import { TestAI } from "@opencode/ai/testing"
+import { AIError, CompactionCheckpointResponse, ProviderID, StreamEvent, ToolDefinition, type LLMRequest } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { openai } from "@opencode/ai/providers"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { aiClient } from "@opencode/core/effect/app-node-platform"
+import { EventTable } from "@opencode/core/event/sql"
+import { Instructions } from "@opencode/core/instructions/index"
+import { Location } from "@opencode/core/location"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Project } from "@opencode/core/project"
+import { ProjectTable } from "@opencode/core/project/sql"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Money } from "@opencode/schema/money"
+import { Service } from "@opencode/core/model"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
+import { SessionCompaction } from "@opencode/core/session/compaction"
+import { SessionContext } from "@opencode/core/session/context"
+import { SessionContextUsage } from "@opencode/core/session/context-usage"
+import { SessionEvent } from "@opencode/core/session/event"
+import { SessionHistory } from "@opencode/core/session/history"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { InstructionState } from "@opencode/core/session/instruction-state"
+import { SessionLcm } from "@opencode/core/session/lcm"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionModelRequest } from "@opencode/core/session/model-request"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionRecentText } from "@opencode/core/session/recent-text"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { SessionStore } from "@opencode/core/session/store"
+import { SessionTransfer } from "@opencode/core/session/transfer"
+import { Session } from "@opencode/core/session"
+import { Token } from "@opencode/core/util/token"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { asc, eq } from "drizzle-orm"
+import { Cause, DateTime, Deferred, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import { testEffect } from "./lib/effect"
+import { languageModel } from "../../ai/test/lib/model"
+
+const READ_TOOL = ToolDefinition.make({ name: "read", description: "Read files", inputSchema: { type: "object" } })
+const testInstructions = Instructions.make({
+  key: Instructions.Key.make("test/lcm"),
+  codec: Schema.toCodecJson(Schema.String),
+  read: Effect.succeed("LCM test instructions"),
+  render: { initial: String, changed: (_previous, value) => value, removed: () => "removed" },
+})
+
+let requests: LLMRequest[] = []
+let summaryText: ((request: LLMRequest) => string) | undefined
+let summaryFailure: ((request: LLMRequest) => AIError | undefined) | undefined
+let streamDelay = 0
+let compactCalls = 0
+
+const summaryModel = languageModel({
+  id: "lcm-summary-model",
+  provider: "test",
+  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+})
+const resolvedSummary = SessionRunnerModel.resolved(summaryModel, {
+  capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+  cost: [
+    {
+      input: Money.USDPerMillionTokens.make(1),
+      output: Money.USDPerMillionTokens.make(2),
+      cache: {
+        read: Money.USDPerMillionTokens.make(0.1),
+        write: Money.USDPerMillionTokens.make(0.5),
+      },
+    },
+  ],
+  limit: { context: 200_000, output: 32_000 },
+})
+
+const defaultSummary = (request: LLMRequest) => {
+  const text = request.messages.at(-1)?.content
+    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+    .join("\n") ?? ""
+  const range = text.match(/Диапазон исходных id сообщений: (\S+)/)?.[1]
+  return `L1 summary for ${range ?? "unknown"}`
+}
+
+const fakeClient = TestAI.layer({
+  stream: (request: LLMRequest) => {
+    requests.push(request)
+    const failure = summaryFailure?.(request)
+    if (failure) return Stream.fail(failure)
+    const text = summaryText ? summaryText(request) : defaultSummary(request)
+    const finish = Stream.make(
+      StreamEvent.textDelta({ id: "summary", text }),
+      StreamEvent.finish({
+        reason: "stop",
+        usage: {
+          inputTokens: 10,
+          outputTokens: 4,
+          nonCachedInputTokens: 10,
+          cacheReadInputTokens: 2,
+          cacheWriteInputTokens: 1,
+          reasoningTokens: 0,
+        },
+      }),
+    )
+    return streamDelay > 0
+      ? Stream.fromEffect(Effect.sleep(streamDelay)).pipe(Stream.drain, Stream.concat(finish))
+      : finish
+  },
+  generate: () => Effect.die("unused"),
+  compact: ((request: LLMRequest) => {
+    compactCalls++
+    requests.push(request)
+    return Effect.succeed(
+      new CompactionCheckpointResponse({
+        checkpoint: {
+          type: "compaction",
+          provider: ProviderID.make("test"),
+          encrypted: "native-encrypted-checkpoint",
+        },
+        responseID: "resp_native",
+        usage: {
+          inputTokens: 20,
+          outputTokens: 4,
+          nonCachedInputTokens: 18,
+          cacheReadInputTokens: 2,
+          cacheWriteInputTokens: 0,
+          reasoningTokens: 0,
+        },
+      }),
+    )
+  }) as unknown as TestAI.Implementation["compact"],
+})
+
+const layer = AppNodeBuilder.build(
+  LayerNode.group([
+    Agent.node,
+    Database.node,
+    Bus.node,
+    SessionProjector.node,
+    SessionInbox.node,
+    SessionStore.node,
+    SessionCompaction.node,
+    SessionContext.node,
+    SessionLcm.node,
+    SessionModelRequest.node,
+    SessionTransfer.node,
+    PluginHooks.node,
+    Session.node,
+  ]),
+  [
+    Bus.node.replace(Bus.configured({ persist: true })),
+    aiClient.replace(fakeClient),
+    SessionRunnerModel.node.replace(
+      Layer.succeed(SessionRunnerModel.Service, {
+        select: () =>
+          Effect.succeed({
+            info: Model.Info.default(Provider.ID.make("test"), Model.ID.make("lcm-summary-model")),
+            variant: undefined,
+          }),
+        resolve: () => Effect.succeed(resolvedSummary),
+      }),
+    ),
+    Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+  ],
+)
+
+const it = testEffect(layer)
+
+const resetFake = () =>
+  Effect.sync(() => {
+    requests = []
+    summaryText = undefined
+    summaryFailure = undefined
+    streamDelay = 0
+    compactCalls = 0
+  })
+
+const configureLcm = (settings: Partial<SessionLcm.Settings> = {}) =>
+  Effect.gen(function* () {
+    const lcm = yield* SessionLcm.Service
+    yield* lcm.transform((editor) => editor.configure({ engine: "lcm", ...settings }))
+    yield* SessionCompaction.Service.use((compaction) =>
+      compaction.transform((editor) => editor.configure({ keep: 40 })),
+    )
+    yield* Agent.Service.use((agent) =>
+      agent.transform((editor) => editor.update(Agent.defaultID, () => {})),
+    )
+    return lcm
+  })
+
+const textUser = (text: string) =>
+  SessionMessage.User.make({
+    id: SessionMessage.ID.create(),
+    type: "user",
+    text,
+    time: { created: DateTime.makeUnsafe(0) },
+  })
+
+const textAssistant = (text: string, input = 10) =>
+  Schema.decodeUnknownSync(SessionMessage.Assistant)({
+    id: SessionMessage.ID.create(),
+    type: "assistant",
+    agent: Agent.defaultID,
+    model: { id: "lcm-summary-model", providerID: "test" },
+    content: [{ type: "text", text }],
+    tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: 0, completed: 1 },
+  })
+
+const tokenText = (tokens: number) => "text".repeat(Math.ceil(tokens / Token.estimate("text")))
+
+const insertSession = (id: Session.ID) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    yield* db
+      .insert(ProjectTable)
+      .values({ id: Project.ID.global, worktree: AbsolutePath.make("/project"), sandboxes: [] })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    yield* db
+      .insert(SessionTable)
+      .values({
+        id,
+        project_id: Project.ID.global,
+        slug: id,
+        directory: "/project",
+        title: id,
+        version: "test",
+      })
+      .run()
+      .pipe(Effect.orDie)
+    const bus = yield* Bus.Service
+    yield* InstructionState.prepare(db, bus, testInstructions, id)
+    const store = yield* SessionStore.Service
+    return yield* store
+      .get(id)
+      .pipe(Effect.flatMap((session) => (session ? Effect.succeed(session) : Effect.die(`session missing: ${id}`))))
+  })
+
+const storeMessages = (sessionID: Session.ID, messages: readonly SessionMessage.Info[]) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    const last = yield* db
+      .select({ seq: SessionMessageTable.seq })
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, sessionID))
+      .orderBy(asc(SessionMessageTable.seq))
+      .all()
+      .pipe(Effect.orDie)
+    const base = last.at(-1)?.seq ?? 0
+    yield* db
+      .insert(SessionMessageTable)
+      .values(
+        messages.map((message, index) => {
+          const { id, type, ...data } = Schema.encodeSync(SessionMessage.Info)(message)
+          return {
+            id: SessionMessage.ID.make(id),
+            session_id: sessionID,
+            type,
+            seq: base + index + 1,
+            time_created: 0,
+            data,
+          }
+        }),
+      )
+      .run()
+      .pipe(Effect.orDie)
+    yield* Bus.reserveSequence(db, sessionID, messages.length)
+  })
+
+const loaded = (session: Session.Info, messages: readonly SessionMessage.Info[], model = resolvedSummary) => ({
+  session,
+  messages,
+  model,
+  agent: { id: Agent.defaultID, info: Agent.Info.default(Agent.defaultID) },
+  initial: [{ key: Instructions.Key.make("test/session"), text: "Session instructions" }],
+  tools: { definitions: [READ_TOOL], execute: () => Effect.die("Compaction must not execute tools") },
+})
+
+const durableEvents = (sessionID: Session.ID) =>
+  Effect.gen(function* () {
+    const db = (yield* Database.Service).db
+    return yield* db
+      .select()
+      .from(EventTable)
+      .where(eq(EventTable.aggregate_id, sessionID))
+      .orderBy(asc(EventTable.seq))
+      .all()
+      .pipe(Effect.orDie)
+  })
+
+const captureCompactionEvents = () =>
+  Effect.gen(function* () {
+    const bus = yield* Bus.Service
+    const events: Array<{ type: string; data: { text?: string }; metadata?: Record<string, unknown> }> = []
+    const fiber = yield* bus
+      .subscribe([SessionEvent.Compaction.Ended, SessionEvent.Compaction.Failed])
+      .pipe(
+        Stream.runForEach((event) =>
+          Effect.sync(() =>
+            events.push({
+              type: event.type,
+              data: "text" in event.data ? { text: event.data.text } : {},
+              metadata: event.metadata,
+            }),
+          ),
+        ),
+        Effect.forkScoped,
+      )
+    return { events, fiber }
+  })
+
+const ENDED_TYPE = Bus.versionedType(SessionEvent.Compaction.Ended.type, 1)
+const USAGE_TYPE = Bus.versionedType(SessionEvent.UsageRecorded.type, 1)
+
+const lcmEvents = (rows: readonly { readonly type: string; readonly data: Record<string, unknown>; readonly metadata?: Record<string, unknown> }[]) =>
+  rows
+    .filter(
+      (row) =>
+        row.type.startsWith("session.compaction.") ||
+        row.type === USAGE_TYPE,
+    )
+    .map((row) => ({
+      type: row.type,
+      data: row.data,
+      ...(row.metadata ? { metadata: row.metadata } : {}),
+    }))
+
+const primaryMessages = (context: SessionContext.Loaded) =>
+  Effect.gen(function* () {
+    const requests = yield* SessionModelRequest.Service
+    return yield* requests.primary({
+      session: context.session,
+      agent: context.agent.id,
+      model: context.model,
+      tools: context.tools,
+      ...SessionModelRequest.baseTranscript({ ...context, agent: context.agent.info }),
+    })
+  })
+
+it.effect("LCM manual compaction builds leaves, publishes digest and renders block plus tail", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_manual")
+    const inputID = SessionMessage.ID.make("msg_lcm_manual")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " Older question with unique body ALPHA-OLD-BODY"),
+      textAssistant(tokenText(40) + " Older answer with unique body BETA-OLD-BODY"),
+      textUser(tokenText(40) + " Newest visible turn GAMMA-TAIL-BODY"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const bus = yield* Bus.Service
+    const compaction = yield* SessionCompaction.Service
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID })
+
+    expect(yield* compaction.compact({ reason: "manual", context: loaded(session, messages), inputID })).toEqual({
+      status: "completed",
+    })
+
+    const contextService = yield* SessionContext.Service
+    const db = (yield* Database.Service).db
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    expect(status.roots).toHaveLength(1)
+    expect(status.roots[0]!.messageIds).toEqual([messages[0]!.id, messages[1]!.id])
+    expect(status.tokensEstimated).toBeGreaterThan(0)
+    expect(requests).toHaveLength(1)
+    const prompt = requests[0]!.messages.at(-1)!
+    expect(prompt.role).toBe("user")
+    expect(prompt.content.some((part) => part.type === "text" && part.text.includes("L1:"))).toBe(true)
+    expect(prompt.content.some((part) => part.type === "text" && part.text.includes("ALPHA-OLD-BODY"))).toBe(true)
+
+    const live = observed.events
+    const endedEvent = live.find((e) => e.type === SessionEvent.Compaction.Ended.type)!
+    expect(endedEvent.metadata).toMatchObject({
+      lcm: {
+        nodes: expect.any(Array),
+        roots: [status.roots[0]!.id],
+        messageIds: [messages[0]!.id, messages[1]!.id],
+        degraded: false,
+        degradedCount: 0,
+        tokensWas: expect.any(Number),
+        tokensBecame: expect.any(Number),
+      },
+      tokensWas: expect.any(Number),
+      tokensBecame: expect.any(Number),
+      degraded: false,
+      degradedCount: 0,
+    })
+    expect(endedEvent.metadata?.roots).toEqual([status.roots[0]!.id])
+    expect(endedEvent.data.text).toContain("1 roots")
+    expect(endedEvent.data.text).not.toContain("ALPHA-OLD-BODY")
+    const durableEnded = lcmEvents(yield* durableEvents(sessionID)).find((e) => e.type === ENDED_TYPE)!
+    expect(durableEnded.data.text).toBe(endedEvent.data.text)
+
+    // Originals stay intact in the database, and the marker is ignored as a history boundary.
+    const rows = yield* db
+      .select({ id: SessionMessageTable.id, type: SessionMessageTable.type })
+      .from(SessionMessageTable)
+      .where(eq(SessionMessageTable.session_id, sessionID))
+      .orderBy(asc(SessionMessageTable.seq))
+      .all()
+      .pipe(Effect.orDie)
+    expect(rows.map((row) => row.id)).toEqual([messages[0]!.id, messages[1]!.id, messages[2]!.id, inputID])
+    expect(yield* SessionHistory.load(db, sessionID, "full")).toHaveLength(3)
+    expect(yield* SessionHistory.load(db, sessionID, "latest")).toHaveLength(3)
+
+    // The next primary request contains the LCM block and the tail, not the old body.
+    const selection = yield* contextService.select(sessionID)
+    const rendered = yield* contextService.load(selection)
+    expect(rendered.messages[0]?.type).toBe("synthetic")
+    expect(SessionRecentText.messageToText(rendered.messages[0]!)).toContain("LCM context (lossless)")
+    expect(rendered.messages.some((m) => m.type === "user" && m.text.includes("GAMMA-TAIL-BODY"))).toBe(true)
+    expect(rendered.messages.some((m) => m.type === "user" && m.text.includes("ALPHA-OLD-BODY"))).toBe(false)
+    const prepared = yield* primaryMessages(rendered)
+    expect(prepared.request.messages.some((m) => m.content.some((p) => p.type === "text" && p.text.includes("LCM context (lossless)")))).toBe(true)
+    expect(prepared.request.messages.some((m) => m.content.some((p) => p.type === "text" && p.text.includes("GAMMA-TAIL-BODY")))).toBe(true)
+    expect(prepared.request.messages.some((m) => m.content.some((p) => p.type === "text" && p.text.includes("ALPHA-OLD-BODY")))).toBe(false)
+  }),
+)
+
+it.effect("auto respects threshold and settings.auto, precompute is a no-op under lcm", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130 })
+    const compaction = yield* SessionCompaction.Service
+    const session = yield* insertSession(Session.ID.make("ses_lcm_auto"))
+    const messages = [
+      textUser(tokenText(40) + " Auto subject"),
+      textAssistant(tokenText(40) + " Auto reply"),
+      textUser(tokenText(40) + " Auto followup"),
+    ]
+    yield* storeMessages(session.id, messages)
+
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, messages),
+        estimate: { measured: 0, estimated: 100 },
+      }),
+    ).toEqual({ status: "skipped" })
+    expect(requests).toHaveLength(0)
+
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, messages),
+        estimate: { measured: 0, estimated: 200_000 },
+      }),
+    ).toEqual({ status: "completed" })
+    expect(requests).toHaveLength(1)
+
+    yield* compaction.transform((editor) => editor.configure({ auto: false }))
+    expect(
+      yield* compaction.compact({
+        reason: "auto",
+        context: loaded(session, messages),
+        estimate: { measured: 0, estimated: 200_000 },
+      }),
+    ).toEqual({ status: "skipped" })
+
+    yield* compaction.transform((editor) => editor.configure({ auto: true }))
+    yield* compaction.precompute(Effect.succeed(loaded(session, messages)), {
+      measured: 199_000,
+      estimated: 0,
+    })
+    expect(requests).toHaveLength(1)
+  }),
+)
+
+it.effect("overflow shrinks the kept tail below a regular compaction", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130 })
+    const compaction = yield* SessionCompaction.Service
+    yield* compaction.transform((editor) => editor.configure({ keep: 80 }))
+    const makeMessages = () =>
+      Array.from(
+        { length: 5 },
+        (_, index) =>
+          index % 2 === 0 ? textUser(tokenText(40) + ` turn-${index}`) : textAssistant(tokenText(40) + ` turn-${index}`),
+      )
+
+    const regular = yield* Effect.gen(function* () {
+      const session = yield* insertSession(Session.ID.make("ses_lcm_regular"))
+      const messages = makeMessages()
+      yield* storeMessages(session.id, messages)
+      const observed = yield* captureCompactionEvents()
+      yield* Effect.yieldNow
+      const outcome = yield* compaction.compact({
+        reason: "manual",
+        context: loaded(session, messages),
+        inputID: SessionMessage.ID.create(),
+      })
+      return { outcome, metadata: observed.events[0]?.metadata }
+    })
+    yield* resetFake()
+    const overflow = yield* Effect.gen(function* () {
+      const session = yield* insertSession(Session.ID.make("ses_lcm_overflow"))
+      const messages = makeMessages()
+      yield* storeMessages(session.id, messages)
+      const observed = yield* captureCompactionEvents()
+      yield* Effect.yieldNow
+      const outcome = yield* compaction.compact({
+        reason: "overflow",
+        context: loaded(session, messages),
+        estimate: { measured: 0, estimated: 200_000 },
+      })
+      return { outcome, metadata: observed.events[0]?.metadata }
+    })
+    expect(regular.outcome.status).toBe("completed")
+    expect(overflow.outcome.status).toBe("completed")
+    expect(Number(overflow.metadata?.tokensWas)).toBeGreaterThan(Number(overflow.metadata?.tokensBecame))
+    expect(Number(overflow.metadata?.tokensBecame)).toBeLessThan(Number(regular.metadata?.tokensBecame))
+  }),
+)
+
+it.effect("legacy summary compaction and lcm markers are not boundaries or transcript messages", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_legacy")
+    const session = yield* insertSession(sessionID)
+    const first = textUser(tokenText(40) + " Legacy before body OLD-LEGACY-UNIQUE")
+    const second = textAssistant(tokenText(40) + " Legacy before reply REPLY-LEGACY-UNIQUE")
+    const marker = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "LCM compacted: 2 leaves",
+      metadata: { lcm: true, roots: ["s1"] },
+      time: { created: DateTime.makeUnsafe(1) },
+    })
+    const third = textUser(tokenText(40) + " After legacy body AFTER-LEGACY-UNIQUE")
+    const objectMarker = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "LCM object marker MUST-BE-IGNORED",
+      metadata: {
+        lcm: {
+          nodes: [],
+          roots: ["s1"],
+          messageIds: [first.id, second.id],
+          degraded: false,
+          degradedCount: 0,
+          tokensWas: 10,
+          tokensBecame: 5,
+        },
+      },
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    const legacy = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "LEGACY-SUMMARY-MUST-BE-IGNORED",
+      time: { created: DateTime.makeUnsafe(3) },
+    })
+    const fourth = textAssistant("After legacy reply TAIL-UNIQUE")
+    yield* storeMessages(sessionID, [first, second, marker, third, objectMarker, legacy, fourth])
+
+    const db = (yield* Database.Service).db
+    expect((yield* SessionHistory.load(db, sessionID, "latest")).map((m) => m.id)).toEqual([
+      legacy.id,
+      fourth.id,
+    ])
+    expect((yield* SessionHistory.load(db, sessionID, "full")).map((m) => m.id)).toEqual([
+      first.id,
+      second.id,
+      third.id,
+      legacy.id,
+      fourth.id,
+    ])
+
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({
+          reason: "manual",
+          context: loaded(session, [first, second, third, fourth]),
+          inputID: SessionMessage.ID.create(),
+        }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    expect(status.roots).toHaveLength(1)
+    expect(status.roots[0]!.messageIds).toEqual([first.id, second.id])
+    const contextService = yield* SessionContext.Service
+    const rendered = yield* contextService.load(yield* contextService.select(sessionID))
+    expect(rendered.messages.some((m) => m.type === "compaction")).toBe(false)
+    expect(JSON.stringify(rendered.messages)).not.toContain("MUST-BE-IGNORED")
+    expect(rendered.messages.some((m) => m.type === "synthetic" && m.text.includes("LCM context"))).toBe(true)
+    expect(
+      rendered.messages.some(
+        (m) =>
+          m.type === "assistant" &&
+          m.content.some((part) => part.type === "text" && part.text.includes("TAIL-UNIQUE")),
+      ),
+    ).toBe(true)
+  }),
+)
+
+it.effect("object LCM marker is excluded by history boundary and context usage SQL filters", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_object_sql")
+    yield* insertSession(sessionID)
+    const first = textUser(tokenText(40) + " SQL-FIRST")
+    const objectMarker = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "OBJECT-MARKER-MUST-NOT-BE-A-BOUNDARY",
+      metadata: {
+        lcm: {
+          nodes: [],
+          roots: [],
+          messageIds: [first.id],
+          degraded: false,
+          degradedCount: 0,
+          tokensWas: 10,
+          tokensBecame: 5,
+        },
+      },
+      time: { created: DateTime.makeUnsafe(1) },
+    })
+    yield* storeMessages(sessionID, [first, objectMarker])
+
+    const db = (yield* Database.Service).db
+    expect(yield* SessionHistory.compactionBeforeStep(db, sessionID)).toBeUndefined()
+    const usage = yield* SessionContextUsage.get({ sessionID })
+    expect(usage.compacted).toBe(false)
+    expect(usage.compactionCount).toBe(0)
+    expect((yield* SessionHistory.load(db, sessionID, "full")).map((m) => m.id)).toEqual([first.id])
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    expect(status.roots).toHaveLength(0)
+  }),
+)
+
+it.effect("provider-native model uses native compaction even when engine is lcm", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 50 })
+    const sessionID = Session.ID.make("ses_lcm_provider_native")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [textUser("Native provider question"), textAssistant("Native provider answer")]
+    yield* storeMessages(sessionID, messages)
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    const nativeModel = SessionRunnerModel.resolved(
+      openai({ apiKey: "fixture", baseURL: "https://api.openai.com/v1" }).model("gpt-5.4-mini"),
+      {
+        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+        cost: [],
+        limit: { context: 200_000, output: 32_000 },
+        compaction: { type: "native" },
+      },
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages, nativeModel), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect(compactCalls).toBe(1)
+
+    const ended = lcmEvents(yield* durableEvents(sessionID)).find((e) => e.type === ENDED_TYPE)!
+    expect(ended.data.native).toBeDefined()
+    expect(ended.metadata?.lcm).toBeUndefined()
+    expect(
+      yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40)).pipe(Effect.map((s) => s.roots)),
+    ).toEqual([])
+    const store = yield* SessionStore.Service
+    const active = yield* store.context(sessionID)
+    expect(active[0]).toMatchObject({
+      id: inputID,
+      type: "compaction",
+      status: "completed",
+      native: expect.any(Object),
+    })
+  }),
+)
+
+it.effect("provider-native model under engine=lcm keeps native context and usage", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 50, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_provider_native_context")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(60) + " ORIGINAL-FIRST"),
+      textAssistant(tokenText(60) + " ORIGINAL-SECOND"),
+      textUser(tokenText(60) + " ORIGINAL-TAIL"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const nativeModel = SessionRunnerModel.resolved(
+      openai({ apiKey: "fixture", baseURL: "https://api.openai.com/v1" }).model("gpt-5.4-mini"),
+      {
+        capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+        cost: [],
+        limit: { context: 200_000, output: 32_000 },
+        compaction: { type: "native" },
+      },
+    )
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages, nativeModel), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    const nativeInfo = {
+      ...Model.Info.default(Provider.ID.make("test"), Model.ID.make("lcm-summary-model")),
+      settings: { compaction: { type: "native" as const } },
+    }
+    const nativeEnv = Layer.mock(Service, { get: () => Effect.succeed(nativeInfo) })
+    const contextMessages = yield* Session.Service.use((sessions) => sessions.context(sessionID)).pipe(
+      Effect.provide(nativeEnv),
+    )
+    expect(contextMessages.map((message) => message.id)).toEqual([inputID])
+
+    const usageID = Session.ID.make("ses_lcm_provider_native_usage")
+    yield* insertSession(usageID)
+    const usageMessages = [
+      textUser(tokenText(60) + " USAGE-FIRST"),
+      textAssistant(tokenText(60) + " USAGE-SECOND"),
+      textUser(tokenText(60) + " USAGE-TAIL"),
+    ]
+    yield* storeMessages(usageID, usageMessages)
+    const doc = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [
+        {
+          messageIds: [usageMessages[0]!.id, usageMessages[1]!.id],
+          summary: "LCM summary",
+          tokens: 10,
+          level: 1,
+          degraded: false,
+        },
+      ],
+      SessionLcm.emptyControl(),
+    ).doc
+    expect((yield* SessionLcm.compareAndSetDocument(usageID, undefined, doc)).ok).toBe(true)
+    yield* SessionLcm.writeControl(usageID, { version: 1, mode: "active", maxNodeId: 1 })
+    const raw = yield* SessionContextUsage.raw({ sessionID: usageID }).pipe(Effect.provide(nativeEnv))
+    expect(raw.parts.some((part) => part.ref?.messageID === usageMessages[0]!.id)).toBe(true)
+  }),
+)
+
+it.effect("X2_LCM_ENGINE=native overrides config and session.context switches boundary", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 50 })
+    summaryText = () => "## Objective\n- native fallback summary"
+    const sessionID = Session.ID.make("ses_lcm_env_native")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [textUser("Env override body"), textAssistant("Env override answer")]
+    yield* storeMessages(sessionID, messages)
+    const original = process.env.X2_LCM_ENGINE
+    try {
+      process.env.X2_LCM_ENGINE = "native"
+      yield* Bus.Service.use((bus) =>
+        bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+      )
+      expect(
+        yield* SessionCompaction.Service.use((compaction) =>
+          compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+        ),
+      ).toEqual({ status: "completed" })
+      expect(requests.some((r) => r.messages.some((m) => m.content.some((p) => p.type === "text" && p.text.includes("L1:"))))).toBe(false)
+      const nativeContext = yield* Session.Service.use((sessions) => sessions.context(sessionID))
+      expect(nativeContext.map((m) => m.id)).toEqual([inputID])
+    } finally {
+      if (original === undefined) delete process.env.X2_LCM_ENGINE
+      else process.env.X2_LCM_ENGINE = original
+    }
+    const sessionAPI = yield* Session.Service
+    const fullContext = yield* sessionAPI.context(sessionID)
+    expect(fullContext.map((m) => m.id)).toEqual([messages[0]!.id, messages[1]!.id, inputID])
+  }),
+)
+
+it.effect("each LCM summary call records usage once and publishes session.usage.updated", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 35, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_usage")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " usage-1"),
+      textAssistant(tokenText(40) + " usage-2"),
+      textUser(tokenText(40) + " usage-3"),
+      textAssistant(tokenText(40) + " usage-4"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const bus = yield* Bus.Service
+    const updates: Array<unknown> = []
+    yield* bus
+      .subscribe(SessionEvent.UsageUpdated)
+      .pipe(
+        Stream.runForEach((event) => Effect.sync(() => updates.push(event))),
+        Effect.forkScoped,
+      )
+    yield* Effect.yieldNow
+    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID })
+
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    expect(requests.length).toBeGreaterThan(1)
+
+    const events = lcmEvents(yield* durableEvents(sessionID))
+    const recorded = events.filter((e) => e.type === USAGE_TYPE)
+    expect(recorded).toHaveLength(requests.length)
+    expect(recorded.every((e) => e.data.source === "compaction")).toBe(true)
+    const ended = events.find((e) => e.type === ENDED_TYPE)!
+    expect(ended.data.tokens).toMatchObject({ input: 10 * requests.length })
+    expect(updates).toHaveLength(requests.length)
+  }),
+)
+
+it.effect("summary error escalates L1 -> L2 -> L3 and writes a degraded leaf without usage", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sessionID = Session.ID.make("ses_lcm_error")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " error-1"),
+      textAssistant(tokenText(40) + " error-2"),
+      textUser(tokenText(40) + " error-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    let calls = 0
+    summaryFailure = () => {
+      calls++
+      return new AIError({ reason: new AIError.Provider({ message: "summary unavailable", problem: "unknown" }) })
+    }
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+    )
+    expect(outcome.status).toBe("completed")
+    const events = lcmEvents(yield* durableEvents(sessionID))
+    expect(calls).toBe(2)
+    expect(events.filter((e) => e.type === USAGE_TYPE)).toHaveLength(0)
+    const live = observed.events
+    expect(live.find((e) => e.type === SessionEvent.Compaction.Ended.type)?.metadata).toMatchObject({
+      lcm: { degraded: true, degradedCount: 1 },
+      degraded: true,
+      degradedCount: 1,
+    })
+    expect(events.some((e) => e.type === ENDED_TYPE)).toBe(true)
+    expect(yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))).toMatchObject({
+      degraded: { total: 1 },
+      roots: [{ level: 3, degraded: true }],
+    })
+  }),
+)
+
+it.live("summary timeout escalates L1 -> L2 -> L3 without duplicate usage", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summarizeTimeoutMs: 5 })
+    streamDelay = 80
+    const sessionID = Session.ID.make("ses_lcm_timeout")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " timeout-1"),
+      textAssistant(tokenText(40) + " timeout-2"),
+      textUser(tokenText(40) + " timeout-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+    )
+    expect(outcome.status).toBe("completed")
+    const events = lcmEvents(yield* durableEvents(sessionID))
+    expect(events.filter((e) => e.type === USAGE_TYPE)).toHaveLength(0)
+    const live = observed.events
+    expect(live.find((e) => e.type === SessionEvent.Compaction.Ended.type)?.metadata).toMatchObject({
+      lcm: { degraded: true, degradedCount: 1 },
+      degraded: true,
+      degradedCount: 1,
+    })
+  }),
+)
+
+it.effect("history deletion invalidates suffix and the next pass rebuilds contiguous roots", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 35 })
+    const sessionID = Session.ID.make("ses_lcm_revert")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " revert-1"),
+      textAssistant(tokenText(40) + " revert-2"),
+      textUser(tokenText(40) + " revert-3"),
+      textAssistant(tokenText(40) + " revert-4"),
+      textUser(tokenText(40) + " revert-5"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const compaction = yield* SessionCompaction.Service
+    expect(
+      yield* compaction.compact({
+        reason: "manual",
+        context: loaded(session, messages),
+        inputID: SessionMessage.ID.create(),
+      }),
+    ).toEqual({ status: "completed" })
+    const lcm = yield* SessionLcm.Service
+    const before = yield* lcm.status(sessionID, undefined, 40)
+    expect(before.roots.length).toBeGreaterThan(1)
+
+    // Simulate a revert that removes a message in the middle of the first root.
+    const db = (yield* Database.Service).db
+    yield* db
+      .delete(SessionMessageTable)
+      .where(eq(SessionMessageTable.id, messages[1]!.id))
+      .run()
+      .pipe(Effect.orDie)
+    const remaining = [messages[0]!, messages[2]!, messages[3]!]
+    expect(
+      yield* compaction.compact({
+        reason: "manual",
+        context: loaded(session, remaining),
+        inputID: SessionMessage.ID.create(),
+      }),
+    ).toEqual({ status: "completed" })
+    const after = yield* lcm.status(sessionID, undefined, 40)
+    const covered = after.roots.flatMap((root) => root.messageIds)
+    expect(covered).toEqual([messages[0]!.id, messages[2]!.id, messages[3]!.id])
+    expect(after.nodes.some((node) => node.messageIds.includes(messages[1]!.id))).toBe(false)
+    const rendered = yield* lcm.render(
+      sessionID,
+      (yield* SessionHistory.entriesForRunner(db, sessionID, undefined, "full")).entries.map((e) => e.message),
+      40,
+    )
+    expect(rendered.block).toContain("3 original messages")
+  }),
+)
+
+it.effect("fresh session has no LCM state and contextUsage counts rendered context plus tools", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 35 })
+    const sessionID = Session.ID.make("ses_lcm_usage_view")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(120) + " usage-view-1"),
+      SessionMessage.Assistant.make({
+        id: SessionMessage.ID.create(),
+        type: "assistant",
+        agent: Agent.defaultID,
+        model: { providerID: Provider.ID.make("test"), id: Model.ID.make("lcm-summary-model") },
+        content: [SessionMessage.AssistantText.make({ type: "text", text: tokenText(120) + " usage-view-2" })],
+        time: { created: DateTime.makeUnsafe(0) },
+      }),
+      textUser(tokenText(60) + " usage-view-tail"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const lcm = yield* SessionLcm.Service
+    expect(yield* lcm.status(sessionID, undefined, 40)).toMatchObject({ roots: [], nodes: [] })
+    const store = yield* SessionStore.Service
+    expect((yield* store.messages({ sessionID, order: "asc" })).map((m) => m.id)).toEqual(messages.map((m) => m.id))
+
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({
+          reason: "manual",
+          context: loaded(session, messages),
+          inputID: SessionMessage.ID.create(),
+        }),
+      ),
+    ).toEqual({ status: "completed" })
+
+    const mockCtx = Layer.mock(SessionContext.Service, {
+      request: {} as SessionContext.Interface["request"],
+      select: (id: Session.ID) =>
+        Effect.succeed({
+          session: { id } as Session.Info,
+          agent: {
+            id: Agent.ID.make("build"),
+            info: { id: Agent.ID.make("build"), name: "build", permissions: [] } as unknown as Agent.Info,
+          } as SessionContext.Selection["agent"],
+          instructions: [] as Instructions.List,
+          tools: {
+            definitions: [READ_TOOL],
+          } as unknown as SessionContext.Selection["tools"],
+        }),
+    })
+    const env = Layer.mergeAll(
+      mockCtx,
+      Layer.succeed(Location.Service, Location.Service.of({
+        directory: AbsolutePath.make("/project"),
+        project: { id: Project.ID.global, directory: AbsolutePath.make("/project"), canonical: AbsolutePath.make("/project") },
+      })),
+      Layer.succeed(Global.Service, {
+        home: "/home/dev",
+        config: "/home/dev/.config/opencode",
+      } as Global.Interface),
+    )
+    const [usage, raw] = yield* Effect.all([
+      SessionContextUsage.get({ sessionID, includeText: true }),
+      SessionContextUsage.raw({ sessionID, includePrompt: true }),
+    ]).pipe(Effect.provide(env))
+    expect(usage.prompt.tools.map((t) => t.label)).toContain("read")
+    expect(raw.parts.some((p) => p.ref?.messageID === messages[0]!.id)).toBe(false)
+    expect(raw.parts.some((p) => p.category === "chat" && p.chars > 0)).toBe(true)
+    const originalEngine = process.env.X2_LCM_ENGINE
+    const nativeUsage = yield* Effect.gen(function* () {
+      yield* Effect.sync(() => {
+        process.env.X2_LCM_ENGINE = "native"
+      })
+      return yield* SessionContextUsage.get({ sessionID })
+    }).pipe(
+      Effect.provide(env),
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (originalEngine === undefined) delete process.env.X2_LCM_ENGINE
+          else process.env.X2_LCM_ENGINE = originalEngine
+        }),
+      ),
+    )
+    expect(usage.estimatedTotal).toBeLessThan(nativeUsage.estimatedTotal)
+    const fullContext = yield* Session.Service.use((sessions) => sessions.context(sessionID))
+    expect(fullContext.map((m) => m.id)).toEqual(messages.map((m) => m.id))
+  }),
+)
+
+it.effect("fork/import copies originals and markers without LCM state, then compact builds nodes", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    const sourceID = Session.ID.make("ses_lcm_fork_source")
+    yield* insertSession(sourceID)
+    const first = textUser(tokenText(40) + " FORK-ORIGINAL-USER")
+    const second = textAssistant(tokenText(40) + " FORK-ORIGINAL-ASSISTANT")
+    const lcmMarker = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "LCM compacted: 1 leaf",
+      metadata: { lcm: true, roots: ["s1"] },
+      time: { created: DateTime.makeUnsafe(1) },
+    })
+    const third = textUser(tokenText(40) + " FORK-TAIL-USER")
+    const legacy = SessionMessage.CompactionCompleted.make({
+      id: SessionMessage.ID.create(),
+      type: "compaction",
+      status: "completed",
+      reason: "manual",
+      summary: "LEGACY-SUMMARY-MUST-BE-IGNORED",
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    yield* storeMessages(sourceID, [first, second, lcmMarker, third, legacy])
+    const sourceDoc = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [
+        {
+          messageIds: [first.id, second.id],
+          summary: "SOURCE-LCM-SUMMARY-MUST-NOT-LEAK",
+          tokens: 10,
+          level: 1,
+          degraded: false,
+        },
+      ],
+      SessionLcm.emptyControl(),
+    ).doc
+    expect((yield* SessionLcm.compareAndSetDocument(sourceID, undefined, sourceDoc)).ok).toBe(true)
+    yield* SessionLcm.writeControl(sourceID, { version: 1, mode: "active", maxNodeId: 1 })
+    const lcm = yield* SessionLcm.Service
+    expect((yield* lcm.status(sourceID, undefined, 40)).roots).toHaveLength(1)
+    expect(yield* lcm.toolsVisible(sourceID)).toBe(true)
+
+    const exported = yield* SessionTransfer.Service.use((transfer) => transfer.export({ sessionID: sourceID }))
+    expect(exported.messages.map((message) => message.id)).toEqual([
+      first.id,
+      second.id,
+      lcmMarker.id,
+      third.id,
+      legacy.id,
+    ])
+    expect(JSON.stringify(exported.messages)).not.toContain("SOURCE-LCM-SUMMARY-MUST-NOT-LEAK")
+
+    const targetID = Session.ID.make("ses_lcm_fork_target")
+    const cloned = {
+      info: { ...exported.info, id: targetID },
+      messages: exported.messages.map((message) => ({ ...message, id: SessionMessage.ID.create() })),
+    }
+    const target = yield* SessionTransfer.Service.use((transfer) =>
+      transfer.import({
+        data: cloned,
+        location: Location.Ref.make({ directory: AbsolutePath.make("/project") }),
+      }),
+    )
+    expect(target.id).toBe(targetID)
+    const db = (yield* Database.Service).db
+    yield* InstructionState.prepare(db, yield* Bus.Service, testInstructions, targetID)
+    const targetDoc = yield* SessionLcm.readDocument(targetID).pipe(
+      Effect.provideService(Database.Service, { db }),
+    )
+    expect(targetDoc.doc.roots).toEqual([])
+    expect(targetDoc.doc.nodes).toEqual({})
+    expect((yield* lcm.status(targetID, undefined, 40)).roots).toEqual([])
+    expect(yield* lcm.toolsVisible(targetID)).toBe(false)
+
+    const contextService = yield* SessionContext.Service
+    const loadedTarget = yield* contextService.load(yield* contextService.select(targetID))
+    expect(loadedTarget.messages.some((m) => m.type === "synthetic" && m.text.includes("LCM context"))).toBe(false)
+    expect(
+      loadedTarget.messages
+        .filter((m) => m.type === "user" || m.type === "assistant")
+        .map((m) => m.id),
+    ).toEqual([cloned.messages[0]!.id, cloned.messages[1]!.id, cloned.messages[3]!.id])
+    expect(loadedTarget.messages.some((m) => m.type === "compaction")).toBe(false)
+    expect(JSON.stringify(loadedTarget.messages)).toContain("FORK-ORIGINAL-USER")
+    expect(JSON.stringify(loadedTarget.messages)).not.toContain("LEGACY-SUMMARY-MUST-BE-IGNORED")
+
+    const inputID = SessionMessage.ID.create()
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID: targetID, reason: "manual", inputID }),
+    )
+    expect(
+      yield* SessionCompaction.Service.use((compaction) =>
+        compaction.compact({ reason: "manual", context: loaded(target, cloned.messages), inputID }),
+      ),
+    ).toEqual({ status: "completed" })
+    const after = yield* lcm.status(targetID, undefined, 40)
+    expect(after.roots).toHaveLength(1)
+    expect(after.roots[0]!.messageIds).toEqual([cloned.messages[0]!.id, cloned.messages[1]!.id])
+    expect(yield* lcm.toolsVisible(targetID)).toBe(true)
+  }),
+)
+
+const precomputeMessages = () => {
+  const now = Date.now()
+  const freshAssistant = (text: string, input: number) =>
+    Schema.decodeUnknownSync(SessionMessage.Assistant)({
+      id: SessionMessage.ID.create(),
+      type: "assistant",
+      agent: Agent.defaultID,
+      model: { id: "lcm-summary-model", providerID: "test" },
+      content: [{ type: "text", text }],
+      tokens: { input, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      time: { created: now, completed: now + 1 },
+    })
+  return [
+    textUser("First question"),
+    freshAssistant("First answer", 80_000),
+    textUser("Second question"),
+    freshAssistant("Second answer", 156_000),
+  ]
+}
+
+it.live("precompute honours per-session control.mode active over global native", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    const session = yield* insertSession(Session.ID.make("ses_lcm_precompute_active"))
+    const messages = precomputeMessages()
+    yield* storeMessages(session.id, messages)
+    yield* SessionLcm.writeControl(session.id, { version: 1, mode: "active", maxNodeId: 0 })
+    expect(yield* SessionLcm.Service.use((lcm) => lcm.resolve(session.id))).toMatchObject({ ok: true, engine: "lcm" })
+    yield* SessionCompaction.Service.use((compaction) =>
+      compaction.precompute(Effect.succeed(loaded(session, messages)), { measured: 156_000, estimated: 0 }),
+    )
+    yield* Effect.sleep("20 millis")
+    expect(requests).toHaveLength(0)
+  }),
+)
+
+it.live("precompute honours per-session control.mode native over global lcm", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm()
+    summaryText = () => "## Objective\n- background summary"
+    const session = yield* insertSession(Session.ID.make("ses_lcm_precompute_native"))
+    const messages = precomputeMessages()
+    yield* storeMessages(session.id, messages)
+    yield* SessionLcm.writeControl(session.id, { version: 1, mode: "native", maxNodeId: 0 })
+    expect(yield* SessionLcm.Service.use((lcm) => lcm.resolve(session.id))).toMatchObject({ ok: true, engine: "native" })
+    const bus = yield* Bus.Service
+    const fired = yield* Deferred.make<void>()
+    const listener = yield* bus
+      .subscribe(SessionEvent.UsageRecorded)
+      .pipe(
+        Stream.runForEach((event) =>
+          event.data.sessionID === session.id
+            ? Deferred.succeed(fired, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        Effect.forkScoped,
+      )
+    yield* Effect.yieldNow
+    yield* SessionCompaction.Service.use((compaction) =>
+      compaction.precompute(Effect.succeed(loaded(session, messages)), { measured: 156_000, estimated: 0 }),
+    )
+    yield* Deferred.await(fired).pipe(Effect.timeout("2 seconds"))
+    yield* Fiber.interrupt(listener)
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.messages.at(-1)!.content.some((part) => part.type === "text" && part.text.includes("## Objective"))).toBe(true)
+  }),
+)
+
+it.live("interrupted non-manual LCM compaction keeps lcm metadata and billed usage", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 35, summarizeTimeoutMs: 10_000 })
+    streamDelay = 30
+    const sessionID = Session.ID.make("ses_lcm_interrupted")
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " interrupt-1"),
+      textAssistant(tokenText(40) + " interrupt-2"),
+      textUser(tokenText(40) + " interrupt-3"),
+      textAssistant(tokenText(40) + " interrupt-4"),
+      textUser(tokenText(40) + " interrupt-5"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const bus = yield* Bus.Service
+    const observed = yield* captureCompactionEvents()
+    const fired = yield* Deferred.make<void>()
+    const listener = yield* bus
+      .subscribe(SessionEvent.UsageRecorded)
+      .pipe(
+        Stream.runForEach((event) =>
+          event.data.sessionID === sessionID
+            ? Deferred.succeed(fired, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        ),
+        Effect.forkScoped,
+      )
+    yield* Effect.yieldNow
+    const fiber = yield* SessionCompaction.Service.use((compaction) =>
+      compaction
+        .compact({ reason: "auto", context: loaded(session, messages), estimate: { measured: 200_000, estimated: 200_000 } })
+        .pipe(Effect.forkChild({ startImmediately: true })),
+    )
+    yield* Deferred.await(fired).pipe(Effect.timeout("2 seconds"))
+    const exit = yield* Fiber.interrupt(fiber).pipe(Effect.exit)
+    if (Exit.isFailure(exit)) expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true)
+    yield* Fiber.interrupt(listener)
+    yield* Effect.sleep("20 millis")
+    const events = lcmEvents(yield* durableEvents(sessionID))
+    const recorded = events.filter((e) => e.type === USAGE_TYPE)
+    expect(recorded.length).toBeGreaterThanOrEqual(1)
+    expect(observed.events.find((e) => e.type === SessionEvent.Compaction.Failed.type)?.metadata?.lcm).toMatchObject({
+      nodes: [],
+      roots: [],
+      messageIds: [],
+      degraded: false,
+      degradedCount: 0,
+      tokensWas: 0,
+      tokensBecame: 0,
+    })
+    const failed = events.find((e) => e.type === Bus.versionedType(SessionEvent.Compaction.Failed.type, 1))!
+    expect(failed.data.error).toMatchObject({ type: "compaction.interrupted" })
+    expect(failed.data.tokens).toMatchObject({ input: 10 * recorded.length })
+    expect(failed.data.cost).toBeDefined()
+    expect(events.some((e) => e.type === ENDED_TYPE)).toBe(false)
+  }),
+)

@@ -28,6 +28,8 @@
 "session.revert.stage":{"method":"POST","path":"/api/session/:sessionID/revert/stage","fields":[["sessionID","params",false,"string"],["messageID","payload",false,null],["files","payload",true,null]],"body":"object","reply":"data"},
 "session.revert.clear":{"method":"DELETE","path":"/api/session/:sessionID/revert","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"empty"},
 "session.revert.commit":{"method":"POST","path":"/api/session/:sessionID/revert/commit","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"empty"},
+"session.lcm.get":{"method":"GET","path":"/api/session/:sessionID/lcm","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"data"},
+"session.lcm.reset":{"method":"DELETE","path":"/api/session/:sessionID/lcm","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"empty"},
 "session.context":{"method":"GET","path":"/api/session/:sessionID/context","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"data"},
 "session.diff":{"method":"GET","path":"/api/session/:sessionID/diff","fields":[["sessionID","params",false,"string"],["from","query",true,"string?"],["to","query",true,"string?"],["context","query",true,"number?"]],"body":null,"reply":"data"},
 "session.inbox.list":{"method":"GET","path":"/api/session/:sessionID/inbox","fields":[["sessionID","params",false,"string"]],"body":null,"reply":"data"},

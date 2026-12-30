@@ -49,6 +49,8 @@ impl Client {
     endpoint!(" `POST /api/session/:sessionID/revert/stage` (`revert.stage`)", session_revert_stage, session_revert_stage_call, data, SessionRevertStageOutput, input: SessionRevertStageInput);
     endpoint!(" `DELETE /api/session/:sessionID/revert` (`revert.clear`)", session_revert_clear, session_revert_clear_call, empty, (), input: SessionRevertClearInput);
     endpoint!(" `POST /api/session/:sessionID/revert/commit` (`revert.commit`)", session_revert_commit, session_revert_commit_call, empty, (), input: SessionRevertCommitInput);
+    endpoint!(" `GET /api/session/:sessionID/lcm` (`lcm.get`)", session_lcm_get, session_lcm_get_call, data, SessionLcmGetOutput, input: SessionLcmGetInput);
+    endpoint!(" `DELETE /api/session/:sessionID/lcm` (`lcm.reset`)", session_lcm_reset, session_lcm_reset_call, empty, (), input: SessionLcmResetInput);
     endpoint!(" `GET /api/session/:sessionID/context` (`context`)", session_context, session_context_call, data, SessionContextOutput, input: SessionContextInput);
     endpoint!(" `GET /api/session/:sessionID/diff` (`diff`)", session_diff, session_diff_call, data, SessionDiffOutput, input: SessionDiffInput);
     endpoint!(" `GET /api/session/:sessionID/inbox` (`inbox.list`)", session_inbox_list, session_inbox_list_call, data, SessionInboxListOutput, input: SessionInboxListInput);

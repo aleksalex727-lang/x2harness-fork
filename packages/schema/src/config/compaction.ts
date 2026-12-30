@@ -13,6 +13,32 @@ export const Percent = Schema.String.check(Schema.isPattern(/^([1-9]\d?(\.\d+)?)
 })
 export type Percent = typeof Percent.Type
 
+export const Engine = Schema.Literals(["native", "lcm", "shadow"]).annotate({
+  identifier: "Config.Compaction.Engine",
+})
+export type Engine = typeof Engine.Type
+
+const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
+const FanIn = Schema.Int.check(Schema.isGreaterThanOrEqualTo(2))
+const SoftRatio = Schema.Finite.check(Schema.isBetween({ minimum: 0.1, maximum: 0.99 }))
+const ExpandChars = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32000 }))
+const StopShare = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))
+const HeadlessOnDegraded = Schema.Literals(["continue", "fail"])
+
+export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
+  chunkTokens: PositiveInt.pipe(optional),
+  summaryTokens: PositiveInt.pipe(optional),
+  condenseFanIn: FanIn.pipe(optional),
+  softRatio: SoftRatio.pipe(optional),
+  maxExpandChars: ExpandChars.pipe(optional),
+  summarizeTimeoutMs: PositiveInt.pipe(optional),
+  shadowBudgetTokens: NonNegativeInt.pipe(optional),
+  headlessOnDegraded: HeadlessOnDegraded.pipe(optional),
+  degradedWindow: PositiveInt.pipe(optional),
+  degradedStopShare: StopShare.pipe(optional),
+  degradedStopConsecutive: PositiveInt.pipe(optional),
+}) {}
+
 export class Info extends Schema.Class<Info>("Config.Compaction")({
   auto: Schema.Boolean.pipe(optional),
   background: Schema.Boolean.pipe(optional).annotate({
@@ -23,5 +49,11 @@ export class Info extends Schema.Class<Info>("Config.Compaction")({
   buffer: Schema.Union([Percent, NonNegativeInt]).pipe(optional).annotate({
     description:
       'Room kept free below the model\'s context window before automatic compaction, as a share of the window from "1%" to "99%", such as "20%" to compact at 80% full. A token count is also accepted.',
+  }),
+  engine: Engine.pipe(optional).annotate({
+    description: "Compaction engine: native summary, lossless context management, or shadow comparison (default: native).",
+  }),
+  lcm: Lcm.pipe(optional).annotate({
+    description: "Lossless context management tuning, used when compaction.engine is lcm or shadow.",
   }),
 }) {}

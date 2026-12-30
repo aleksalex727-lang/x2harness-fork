@@ -31,7 +31,11 @@ export const encodePart = Schema.encodeSync(SessionMessage.AssistantContent)
  * windows do for model-neutral readers (`latest`), never for the original transcript
  * (`local`), and only when the target model and its credential can replay them.
  */
-export type Boundary = "latest" | "local" | { readonly ref: Model.Ref; readonly credentialID?: Credential.ID }
+export type Boundary =
+  | "latest"
+  | "local"
+  | "full"
+  | { readonly ref: Model.Ref; readonly credentialID?: Credential.ID }
 
 /**
  * Provider state (item IDs, encrypted reasoning, signatures, native windows) belongs to the account that produced it,
@@ -46,6 +50,12 @@ export const isNativeCompaction = (
   message: SessionMessage.Info,
 ): message is SessionMessage.CompactionCompleted & { readonly native: { readonly messages: unknown } } =>
   message.type === "compaction" && message.status === "completed" && message.native?.messages !== undefined
+
+/** A durable LCM marker: it records a digest only, never a history boundary or transcript message. */
+export const isLcmMarker = (message: { readonly metadata?: Readonly<Record<string, unknown>> }) => {
+  const lcm = message.metadata?.lcm
+  return lcm === true || (typeof lcm === "object" && lcm !== null)
+}
 
 /**
  * A native compaction's window: canonical AI messages, stored as JSON. Windows stored before `@opencode/ai` named
@@ -82,13 +92,15 @@ function renameMetadata(value: Record<string, unknown>) {
 // Like other native data, a window only replays on the model that made it. One that no longer decodes, for example
 // a malformed one from a compaction hook, is skipped the same way instead of failing the session.
 const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
-  !isNativeCompaction(message) ||
-  boundary === "latest" ||
-  (boundary !== "local" &&
-    message.model?.providerID === boundary.ref.providerID &&
-    message.model.id === boundary.ref.id &&
-    sameCredential(message.credentialID, boundary.credentialID) &&
-    decodesWindow(message.native.messages))
+  !isLcmMarker(message) &&
+  (boundary === "full" ||
+    !isNativeCompaction(message) ||
+    boundary === "latest" ||
+    (boundary !== "local" &&
+      message.model?.providerID === boundary.ref.providerID &&
+      message.model.id === boundary.ref.id &&
+      sameCredential(message.credentialID, boundary.credentialID) &&
+      decodesWindow(message.native.messages)))
 
 const latestCompaction = Effect.fnUntraced(function* (
   db: DatabaseService,
@@ -96,6 +108,7 @@ const latestCompaction = Effect.fnUntraced(function* (
   boundary: Boundary,
   before?: number,
 ) {
+  if (boundary === "full") return undefined
   return yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
@@ -104,6 +117,7 @@ const latestCompaction = Effect.fnUntraced(function* (
         eq(SessionMessageTable.session_id, sessionID),
         eq(SessionMessageTable.type, "compaction"),
         sql`json_extract(${SessionMessageTable.data}, '$.status') = 'completed'`,
+        sql`coalesce(json_extract(${SessionMessageTable.data}, '$.metadata.lcm'), 0) = 0`,
         before === undefined ? undefined : lt(SessionMessageTable.seq, before),
         boundary === "latest"
           ? undefined
@@ -455,6 +469,7 @@ export const compactionBeforeStep = Effect.fn("SessionHistory.compactionBeforeSt
           and(
             eq(SessionMessageTable.type, "compaction"),
             sql`json_extract(${SessionMessageTable.data}, '$.status') = 'completed'`,
+            sql`coalesce(json_extract(${SessionMessageTable.data}, '$.metadata.lcm'), 0) = 0`,
           ),
         ),
       ),

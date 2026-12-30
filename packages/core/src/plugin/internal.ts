@@ -64,6 +64,7 @@ import { RipgrepBinary } from "../ripgrep/binary.js"
 import { Automation } from "../automation.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
+import { SessionLcm } from "../session/lcm.js"
 import { SessionContext } from "../session/context.js"
 import { SessionInstructions } from "../session/instructions.js"
 import { SessionSearch } from "../session/search.js"
@@ -96,6 +97,7 @@ import { AutomationTools } from "../tool/plugin/automation.js"
 import { CrossSessionTools } from "../tool/plugin/cross-session.js"
 import { SessionInterruptTool } from "../tool/plugin/session-interrupt.js"
 import { CancelTool } from "../tool/plugin/cancel.js"
+import { LcmTools } from "../tool/plugin/lcm.js"
 import { SessionSearchTools } from "../tool/plugin/session-search.js"
 import { ShellTool } from "../tool/plugin/shell.js"
 import { SkillTool } from "../tool/plugin/skill.js"
@@ -193,6 +195,7 @@ const nodes = [
   Automation.node,
   Session.node,
   SessionCompaction.node,
+  SessionLcm.node,
   SessionContext.node,
   SessionInstructions.node,
   SessionSearch.node,
@@ -261,6 +264,7 @@ const pre = [
   MachineTools.Plugin,
   CrossSessionTools.Plugin,
   SessionInterruptTool.Plugin,
+  LcmTools.Plugin,
   SessionSearchTools.Plugin,
   ShellTool.Plugin,
   SkillTool.Plugin,
@@ -280,6 +284,7 @@ const post = [
   BrowserPlugin,
   ConfigCommandPlugin.Plugin,
   ConfigObservers.compaction,
+  ConfigObservers.lcm,
   ConfigFormatterPlugin.Plugin,
   ConfigObservers.image,
   ConfigObservers.locationWatcher,

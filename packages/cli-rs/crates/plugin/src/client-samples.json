@@ -28,6 +28,8 @@
 "session.revert.stage":{"sessionID":"s0","messageID":"s0","files":true},
 "session.revert.clear":{"sessionID":"s0"},
 "session.revert.commit":{"sessionID":"s0"},
+"session.lcm.get":{"sessionID":"s0"},
+"session.lcm.reset":{"sessionID":"s0"},
 "session.context":{"sessionID":"s0"},
 "session.diff":{"sessionID":"s0","from":"s1","to":"s1","context":2},
 "session.inbox.list":{"sessionID":"s0"},
