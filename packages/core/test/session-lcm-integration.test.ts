@@ -55,6 +55,7 @@ const testInstructions = Instructions.make({
 let requests: LLMRequest[] = []
 let summaryText: ((request: LLMRequest) => string) | undefined
 let summaryFailure: ((request: LLMRequest) => AIError | undefined) | undefined
+let reasoningTokens = 0
 let streamDelay = 0
 let compactCalls = 0
 
@@ -91,6 +92,23 @@ const fakeClient = TestAI.layer({
     requests.push(request)
     const failure = summaryFailure?.(request)
     if (failure) return Stream.fail(failure)
+    // A reasoning model spends maxTokens before visible text: if the completion budget cannot hold both the
+    // hidden reasoning and the summary, the call ends at the output limit without a summary.
+    if (reasoningTokens > 0 && (request.maxTokens ?? 0) <= reasoningTokens) {
+      return Stream.make(
+        StreamEvent.finish({
+          reason: "length",
+          usage: {
+            inputTokens: 10,
+            outputTokens: reasoningTokens,
+            nonCachedInputTokens: 10,
+            cacheReadInputTokens: 0,
+            cacheWriteInputTokens: 0,
+            reasoningTokens,
+          },
+        }),
+      )
+    }
     const text = summaryText ? summaryText(request) : defaultSummary(request)
     const finish = Stream.make(
       StreamEvent.textDelta({ id: "summary", text }),
@@ -175,6 +193,7 @@ const resetFake = () =>
     requests = []
     summaryText = undefined
     summaryFailure = undefined
+    reasoningTokens = 0
     streamDelay = 0
     compactCalls = 0
   })
@@ -881,6 +900,40 @@ it.effect("summary error escalates L1 -> L2 -> L3 and writes a degraded leaf wit
       degraded: { total: 1 },
       roots: [{ level: 3, degraded: true }],
     })
+  }),
+)
+
+it.effect("BUG-008: a reasoning model keeps its own budget while the visible summary stays within summaryTokens", () =>
+  Effect.gen(function* () {
+    yield* resetFake()
+    yield* configureLcm({ chunkTokens: 130, summaryTokens: 120 })
+    reasoningTokens = 1_000
+    const sessionID = Session.ID.make("ses_lcm_reasoning")
+    const inputID = SessionMessage.ID.create()
+    const session = yield* insertSession(sessionID)
+    const messages = [
+      textUser(tokenText(40) + " reasoning-1"),
+      textAssistant(tokenText(40) + " reasoning-2"),
+      textUser(tokenText(40) + " reasoning-3"),
+    ]
+    yield* storeMessages(sessionID, messages)
+    const observed = yield* captureCompactionEvents()
+    yield* Effect.yieldNow
+    yield* Bus.Service.use((bus) =>
+      bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID }),
+    )
+    const outcome = yield* SessionCompaction.Service.use((compaction) =>
+      compaction.compact({ reason: "manual", context: loaded(session, messages), inputID }),
+    )
+    expect(outcome.status).toBe("completed")
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.maxTokens).toBeGreaterThan(1_000)
+    const status = yield* SessionLcm.Service.use((lcm) => lcm.status(sessionID, undefined, 40))
+    expect(status.roots).toHaveLength(1)
+    expect(status.roots[0]).toMatchObject({ level: 1, degraded: false })
+    expect(status.degraded).toMatchObject({ total: 0, stop: false })
+    const ended = observed.events.find((e) => e.type === SessionEvent.Compaction.Ended.type)!
+    expect(ended.metadata).toMatchObject({ degraded: false, degradedCount: 0 })
   }),
 )
 

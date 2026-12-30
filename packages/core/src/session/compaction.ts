@@ -487,7 +487,10 @@ export const layer = Layer.effect(
             time: { created: DateTime.makeUnsafe(0) },
           })
           const prepared = yield* prepare(context, [message], input.summaryTokens)
-          const request: LLMRequest = { ...prepared.request, maxTokens: input.summaryTokens }
+          // `summaryTokens` bounds the visible summary (prompt and validateSummary), not the completion limit:
+          // a reasoning model spends part of maxTokens before any visible text, so the request keeps the
+          // output limit sized by the compaction transport (reasoning and summary output have separate budgets).
+          const request: LLMRequest = prepared.request
           const reply = yield* lcmStream(context, request, prepared, usage)
           const validated = SessionLcm.validateSummary(input.level, reply.text, input.summaryTokens)
           if (!validated.ok) return { ok: false as const, reason: validated.reason }
