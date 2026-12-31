@@ -103,6 +103,9 @@ export const NodeView = Schema.Struct({ id: NodeID, ...Node.fields }).annotate({
 })
 export interface NodeView extends Schema.Schema.Type<typeof NodeView> {}
 
+/** Maximum characters per `lcm_expand` page; the default remains `compaction.lcm.maxExpandChars`. */
+export const EXPAND_MAX_CHARS = 128_000
+
 const NonNegativeFinite = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
 
 export const ContextBreakdown = Schema.Struct({

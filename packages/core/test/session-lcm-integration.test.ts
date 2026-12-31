@@ -1852,6 +1852,11 @@ it.effect("P0.1/P0.3: compaction condenses old roots, lcm_expand returns origina
       offset = next.nextOffset
     }
     expect(pages).toBe(expected)
+    const largePage = yield* lcm.expand(sessionID, { nodeId: "s6", limitChars: 128_000 })
+    expect(largePage.text).toBe(expected)
+    expect(largePage.nextOffset).toBeUndefined()
+    const oversized = yield* lcm.expand(sessionID, { nodeId: "s6", limitChars: 128_001 }).pipe(Effect.exit)
+    expect(Exit.isFailure(oversized)).toBe(true)
     const foreign = yield* lcm.expand(sessionID, { nodeId: "s99" }).pipe(Effect.exit)
     expect(Exit.isFailure(foreign)).toBe(true)
   }),

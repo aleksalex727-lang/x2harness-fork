@@ -597,7 +597,34 @@ describe("SessionLcm pure tool helpers", () => {
     expectThrows(() => expandOriginals(messages, doc, { messageIds: ["msg_foreign"] }, 8_000))
     expectThrows(() => expandOriginals(messages, doc, { nodeId: "s1", offset: -1 }, 8_000))
     expectThrows(() => expandOriginals(messages, doc, { nodeId: "s1", limitChars: 0 }, 8_000))
-    expectThrows(() => expandOriginals(messages, doc, { nodeId: "s1", limitChars: 32_001 }, 8_000))
+    expectThrows(() => expandOriginals(messages, doc, { nodeId: "s1", limitChars: 128_001 }, 8_000))
+  })
+
+  test("expandOriginals supports up to 128000 chars per page while default stays 8000", () => {
+    expect(SessionLcm.EXPAND_MAX_CHARS).toBe(128_000)
+    const payload = "Z".repeat(100_000)
+    const bigMessages = [user("msg_big", payload)]
+    const bigDoc = docFor([["msg_big"]])
+    const full = expandOriginals(bigMessages, bigDoc, { nodeId: "s1", limitChars: 128_000 }, 8_000)
+    expect(full.text.length).toBeGreaterThan(32_000)
+    expect(full.nextOffset).toBeUndefined()
+
+    const paged = expandOriginals(bigMessages, bigDoc, { nodeId: "s1", limitChars: 32_000 }, 8_000)
+    expect(paged.text.length).toBe(32_000)
+    expect(paged.nextOffset).toBe(32_000)
+
+    const defaultPage = expandOriginals(bigMessages, bigDoc, { nodeId: "s1" }, 8_000)
+    expect(defaultPage.text.length).toBe(8_000)
+    expect(defaultPage.nextOffset).toBe(8_000)
+    expectThrows(() => expandOriginals(bigMessages, bigDoc, { nodeId: "s1", limitChars: 128_001 }, 8_000))
+  })
+
+  test("LcmExpandInput schema accepts 128000 and rejects 128001", () => {
+    expect(Schema.decodeUnknownSync(SessionLcm.LcmExpandInput)({ nodeId: "s1", limitChars: 128_000 })).toEqual({
+      nodeId: "s1",
+      limitChars: 128_000,
+    })
+    expect(Exit.isFailure(Schema.decodeUnknownExit(SessionLcm.LcmExpandInput)({ nodeId: "s1", limitChars: 128_001 }))).toBe(true)
   })
 
   test("property: unicode pagination is lossless and grep excerpts stay within 200 chars", () => {

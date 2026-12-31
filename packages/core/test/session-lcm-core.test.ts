@@ -1271,4 +1271,41 @@ describe("SessionLcm L3 failure telemetry", () => {
       ),
     ).toEqual(messages.map((message) => message.id))
   })
+
+  test("expandOriginals honors EXPAND_MAX_CHARS and keeps maxExpandChars as the default page size", () => {
+    expect(SessionLcm.EXPAND_MAX_CHARS).toBe(128_000)
+    const messages = [user(1, "A".repeat(130_000))]
+    const { doc } = SessionLcm.applyLeafNodes(
+      SessionLcm.emptyDocument(),
+      [{ messageIds: [messageID(1)], summary: "summary", tokens: 1, level: 1, degraded: false }],
+      SessionLcm.emptyControl(),
+    )
+    const full = SessionLcm.expandOriginals(messages, doc, { nodeId: "s1", limitChars: 128_000 }, 8_000)
+    expect(full.text.length).toBe(128_000)
+    expect(full.nextOffset).toBe(128_000)
+    const tail = SessionLcm.expandOriginals(
+      messages,
+      doc,
+      { nodeId: "s1", offset: full.nextOffset!, limitChars: 128_000 },
+      8_000,
+    )
+    expect(tail.text.length).toBeGreaterThan(0)
+    expect(tail.nextOffset).toBeUndefined()
+    const firstById = SessionLcm.expandOriginals(
+      messages,
+      doc,
+      { messageIds: [messageID(1)], limitChars: 128_000 },
+      8_000,
+    )
+    const secondById = SessionLcm.expandOriginals(
+      messages,
+      doc,
+      { messageIds: [messageID(1)], offset: firstById.nextOffset!, limitChars: 128_000 },
+      8_000,
+    )
+    expect(full.text + tail.text).toBe(firstById.text + secondById.text)
+    const fallback = SessionLcm.expandOriginals(messages, doc, { nodeId: "s1" }, 8_000)
+    expect(fallback.text.length).toBe(8_000)
+    expect(fallback.nextOffset).toBe(8_000)
+  })
 })

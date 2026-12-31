@@ -6,7 +6,7 @@ import { Automation } from "@opencode/schema/automation"
 import { Session } from "@opencode/schema/session"
 import type { SessionError } from "@opencode/schema/session-error"
 import type { Engine, HeadlessOnDegraded, Mode } from "@opencode/schema/session-lcm"
-import { SessionLcmState } from "@opencode/schema/session-lcm"
+import { SessionLcmState, EXPAND_MAX_CHARS } from "@opencode/schema/session-lcm"
 import { Tool } from "@opencode/schema/tool"
 import { Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope } from "effect"
 import { CodeModeAgents } from "../codemode/agents.js"
@@ -21,6 +21,7 @@ import { SessionMessage } from "./message.js"
 import { SessionRecentText } from "./recent-text.js"
 import { SessionTable } from "./sql.js"
 
+export { EXPAND_MAX_CHARS }
 export type { Engine, HeadlessOnDegraded, Mode }
 
 export type Settings = {
@@ -796,8 +797,8 @@ export const LcmExpandInput = Schema.Struct({
   offset: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))).annotate({
     description: "Character offset from the previous page's nextOffset (default 0).",
   }),
-  limitChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32_000 }))).annotate({
-    description: "Maximum characters per page, 1..32000 (default compaction.lcm.maxExpandChars).",
+  limitChars: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: EXPAND_MAX_CHARS }))).annotate({
+    description: "Maximum characters per page, 1..128000 (default compaction.lcm.maxExpandChars).",
   }),
 })
 export type LcmExpandInput = typeof LcmExpandInput.Type
@@ -3105,8 +3106,9 @@ export function expandOriginals(
   if ((nodeId === undefined) === (messageIds === undefined)) throw new Error("Specify exactly one of nodeId or messageIds")
   const offset = input.offset ?? 0
   if (!Number.isInteger(offset) || offset < 0) throw new Error("Invalid LCM expand offset")
-  const limitChars = input.limitChars ?? Math.min(Math.max(1, maxExpandChars), 32_000)
-  if (!Number.isInteger(limitChars) || limitChars < 1 || limitChars > 32_000) throw new Error("Invalid LCM expand limitChars")
+  const limitChars = input.limitChars ?? Math.min(Math.max(1, maxExpandChars), EXPAND_MAX_CHARS)
+  if (!Number.isInteger(limitChars) || limitChars < 1 || limitChars > EXPAND_MAX_CHARS)
+    throw new Error("Invalid LCM expand limitChars")
 
   const ids: ReadonlyArray<string> =
     nodeId !== undefined ? collectNodeMessageIds(doc, nodeId, new Set()) : (messageIds ?? [])
