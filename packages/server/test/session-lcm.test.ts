@@ -79,7 +79,7 @@ const leaf = (messageIds: string[], degraded: boolean): SessionLcmState.Node => 
 const provideDatabase = <A, E>(effect: Effect.Effect<A, E, Database.Service>, database: Database.Interface) =>
   effect.pipe(Effect.provideService(Database.Service, database))
 
-it.live("GET returns empty native status and isolates nodes by session", () =>
+it.live("GET returns empty default status (lcm) and isolates nodes by session", () =>
   Effect.gen(function* () {
     const { database, request, createSession } = yield* setup()
     const owner = yield* createSession("owner")
@@ -97,7 +97,7 @@ it.live("GET returns empty native status and isolates nodes by session", () =>
     const response = yield* request("GET", `/api/session/${foreign}/lcm`)
     expect(response.status).toBe(200)
     const status = Schema.decodeUnknownSync(StatusResponse)(yield* Effect.promise(() => response.json())).data
-    expect(status.engine).toBe("native")
+    expect(status.engine).toBe("lcm")
     expect(status.manualOnly).toBe(false)
     expect(status.roots).toEqual([])
     expect(status.nodes).toEqual([])
