@@ -26,6 +26,13 @@ const RULE_R4: SessionLcm.TailTruncationRule = {
   reasoningMaxTokens: 0,
 }
 
+/** R6 from the Q23 S2 run (`tailReasoningMaxTokens=1000`, tools uncapped), pinned locally. */
+const RULE_R6: SessionLcm.TailTruncationRule = {
+  toolMaxAgeMessages: 0,
+  toolMaxTokens: 0,
+  reasoningMaxTokens: 1000,
+}
+
 const config = Config.testLayer()
 const it = testEffect(
   Layer.merge(
@@ -192,7 +199,7 @@ describe("R4 tail truncation semantics", () => {
     expect(SessionLcm.truncateTailMessages(messages, SessionLcm.TAIL_TRUNCATION_OFF)).toEqual(messages)
   })
 
-  test("reasoningMaxTokens truncates reasoning only when enabled, preserving tool structure", () => {
+  test("reasoningMaxTokens omits over-cap reasoning only when enabled, preserving tool structure", () => {
     const messages = tailFixture()
     const rule: SessionLcm.TailTruncationRule = {
       toolMaxAgeMessages: 0,
@@ -201,12 +208,40 @@ describe("R4 tail truncation semantics", () => {
     }
     const truncated = SessionLcm.truncateTailMessages(messages, rule)
     const reasoning = SessionLcm.messageModelText(truncated[1]!)
-    expect(reasoning).toContain("[Assistant reasoning truncated: ")
+    expect(reasoning).not.toContain("[Assistant reasoning truncated:")
+    expect(reasoning).not.toContain("[Assistant reasoning]:")
     expect(reasoning).toContain("Ответ до инструмента")
     expect(reasoning).toContain("ФАКТ_СТАРЫЙ_КОНЕЦ")
+    expect(truncated[1]!.type === "assistant" && truncated[1]!.content.some((part) => part.type === "reasoning")).toBe(false)
     expect(SessionLcm.messageModelText(truncated[3]!)).toBe(SessionLcm.messageModelText(messages[3]!))
     const outgoing = toLLMMessages(messages, model, "test-provider", undefined, undefined, rule)
-    expect(outgoing.some((message) => message.content.some((part) => part.type === "reasoning" && part.text.includes("[Assistant reasoning truncated: ")))).toBe(true)
+    expect(outgoing.some((message) => message.content.some((part) => part.type === "reasoning"))).toBe(false)
+    expect(sentText(messages)).toContain("[Tool result truncated: ")
+  })
+
+  test("R6 (1000t): over-cap reasoning is omitted from content, messageModelText and outgoing prompt", () => {
+    const longReasoning = reasoningPart("р".repeat(5000))
+    const messages = [
+      assistant(50, [longReasoning, textPart("Видимый ответ")]),
+      assistant(51, [longReasoning]),
+      assistant(52, [reasoningPart("коротко")]),
+    ]
+    const before = JSON.stringify(messages)
+    const truncated = SessionLcm.truncateTailMessages(messages, RULE_R6)
+    expect(JSON.stringify(messages)).toBe(before)
+    expect(truncated[0]!.type === "assistant" && truncated[0]!.content.map((part) => part.type)).toEqual(["text"])
+    expect(truncated[1]!.type === "assistant" && truncated[1]!.content).toEqual([])
+    expect(truncated[2]!.type === "assistant" && truncated[2]!.content).toEqual(messages[2]!.type === "assistant" ? messages[2]!.content : [])
+    for (const message of truncated) {
+      expect(SessionLcm.messageModelText(message)).not.toContain("Assistant reasoning truncated")
+    }
+    expect(SessionLcm.messageModelText(truncated[0]!)).toBe("[Assistant]: Видимый ответ")
+    expect(SessionLcm.messageModelText(truncated[1]!)).toBe("")
+    expect(SessionLcm.messageModelText(truncated[2]!)).toBe("[Assistant reasoning]: коротко")
+    expect(SessionLcm.truncateForPrompt(truncated[1]!, RULE_R6, 0)).toEqual(truncated[1])
+    const outgoing = toLLMMessages(messages, model, "test-provider", undefined, undefined, RULE_R6)
+    expect(outgoing.every((message) => message.content.every((part) => part.type !== "reasoning"))).toBe(true)
+    expect(JSON.stringify(outgoing)).not.toContain("Assistant reasoning truncated")
   })
 
   test("age boundary: fresh (<2) is not age-replaced, old (>=2) is age-replaced", () => {
@@ -331,7 +366,7 @@ describe("R4 tail truncation semantics", () => {
     expect(statuses.flat().includes("unavailable")).toBe(false)
   })
 
-  test("R6: truncating reasoning drops provider native/signature, untruncated reasoning keeps it", () => {
+  test("R6: over-cap signed reasoning is omitted, untruncated reasoning keeps native", () => {
     const native = { anthropic: { signature: "provider-signature" } }
     const signedReasoning = SessionMessage.AssistantReasoning.make({ type: "reasoning", text: "р".repeat(400), native })
     const shortReasoning = SessionMessage.AssistantReasoning.make({ type: "reasoning", text: "коротко", native })
@@ -347,16 +382,44 @@ describe("R4 tail truncation semantics", () => {
     expect(first.type).toBe("assistant")
     if (first.type !== "assistant") return
     const parts = first.content
-    expect(parts[0]!.type).toBe("reasoning")
-    expect("native" in parts[0]!).toBe(false)
-    expect(parts[0]!.type === "reasoning" && parts[0]!.text).toContain("[Assistant reasoning truncated: ")
-    expect(parts[1]).toMatchObject({ type: "reasoning", native })
+    expect(parts.length).toBe(2)
+    expect(parts[0]).toMatchObject({ type: "reasoning", native })
+    expect(parts[1]).toMatchObject({ type: "text", text: "Ответ" })
+    expect(SessionLcm.messageModelText(first)).not.toContain("Assistant reasoning truncated")
 
     const outgoing = toLLMMessages(messages, model, "test-provider", undefined, undefined, rule)
     const outgoingReasoning = outgoing[0]!.content.filter((part) => part.type === "reasoning")
-    expect(outgoingReasoning.length).toBe(2)
-    expect(outgoingReasoning[0]!.type === "reasoning" && outgoingReasoning[0]!.native).toBeUndefined()
-    expect(outgoingReasoning[1]!.type === "reasoning" && outgoingReasoning[1]!.native).toEqual({ "test-provider": native })
+    expect(outgoingReasoning.length).toBe(1)
+    expect(outgoingReasoning[0]!.type === "reasoning" && outgoingReasoning[0]!.native).toEqual({ "test-provider": native })
+  })
+
+  test("property: 100 random reasoning bodies under R6 are omitted or kept whole, never marked", () => {
+    let seed = 7
+    const next = () => {
+      seed = (seed * 1103515245 + 12345) >>> 0
+      return seed / 2 ** 32
+    }
+    const alphabet = "абвгдежзиклмнопрстуфхцчшщъыьэюяabcdefghijklmnopqrstuvwxyz0123456789 \n"
+    for (let i = 0; i < 100; i++) {
+      const length = Math.floor(next() * 6000)
+      let body = ""
+      for (let c = 0; c < length; c++) body += alphabet[Math.floor(next() * alphabet.length)]
+      const message = assistant(60 + i, [reasoningPart(body), textPart("Ответ")])
+      const before = JSON.stringify(message)
+      const truncated = SessionLcm.truncateForPrompt(message, RULE_R6, i % 4)
+      expect(JSON.stringify(message)).toBe(before)
+      expect(truncated.type === "assistant" && truncated.content.some((part) => part.type === "text" && part.text === "Ответ")).toBe(true)
+      const modelText = SessionLcm.messageModelText(truncated)
+      expect(modelText).not.toContain("Assistant reasoning truncated")
+      const reasoning = truncated.type === "assistant" ? truncated.content.filter((part) => part.type === "reasoning") : []
+      expect(reasoning.length).toBeLessThanOrEqual(1)
+      if (reasoning[0]?.type === "reasoning") {
+        expect(SessionLcm.estimateTextTokensModel(reasoning[0].text)).toBeLessThanOrEqual(RULE_R6.reasoningMaxTokens)
+        expect(modelText).toContain("[Assistant reasoning]: ")
+      } else {
+        expect(modelText).not.toContain("[Assistant reasoning]:")
+      }
+    }
   })
 
   /** Conscious deviation from `splitSections`: prefix-looking lines inside a tool body stay part of the tool section. */

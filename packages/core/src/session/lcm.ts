@@ -2028,16 +2028,13 @@ export function truncateForPrompt(
   const toolCap = Math.max(0, Math.floor(rule.toolMaxTokens))
   const reasoningCap = Math.max(0, Math.floor(rule.reasoningMaxTokens))
   let changed = false
-  const content: SessionMessage.AssistantContent[] = message.content.map((part) => {
+  const content: SessionMessage.AssistantContent[] = message.content.flatMap((part) => {
     if (part.type === "reasoning" && reasoningCap > 0) {
-      if (estimateTextTokensModel(part.text) <= reasoningCap) return part
+      if (estimateTextTokensModel(part.text) <= reasoningCap) return [part]
       changed = true
-      // A provider signature/encrypted reasoning is bound to the original text; never replay it with truncated text.
-      return {
-        type: "reasoning",
-        text: truncatedSectionText(part.text, reasoningCap, "Assistant reasoning truncated"),
-        ...(part.time === undefined ? {} : { time: part.time }),
-      }
+      // Omit over-cap reasoning entirely: a prompt marker can be copied by the model into its visible answer,
+      // and a provider signature/encrypted reasoning cannot be replayed with modified text.
+      return []
     }
     if (part.type === "tool" && part.state.status === "completed" && (maxAge > 0 || toolCap > 0)) {
       const body = SessionRecentText.serializeToolContent(part.state.content)
@@ -2048,16 +2045,16 @@ export function truncateForPrompt(
         : toolCap > 0 && estimateTextTokensModel(body) > toolCap
           ? truncatedSectionText(body, toolCap, "Tool result truncated")
           : undefined
-      if (omittedText === undefined) return part
+      if (omittedText === undefined) return [part]
       changed = true
       const truncated: SessionMessage.AssistantTool = {
         ...part,
         state: { ...part.state, content: [{ type: "text", text: omittedText }] },
       }
       if (ageReplaced) truncatedToolParts.add(truncated)
-      return truncated
+      return [truncated]
     }
-    return part
+    return [part]
   })
   return changed ? { ...message, content } : message
 }
