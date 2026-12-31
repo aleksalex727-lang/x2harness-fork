@@ -268,7 +268,8 @@ describe("SessionLcm.resolveConfig", () => {
     const resolved = SessionLcm.resolveConfig(SessionLcm.DEFAULT_SETTINGS, undefined, undefined)
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
-    expect(resolved.engine).toBe("native")
+    expect(SessionLcm.DEFAULT_SETTINGS.engine).toBe("lcm")
+    expect(resolved.engine).toBe("lcm")
     expect(resolved.manualOnly).toBe(false)
     expect(resolved.warning).toBeUndefined()
     expect(resolved.config).toEqual({
@@ -291,8 +292,8 @@ describe("SessionLcm.resolveConfig", () => {
       summaryConcurrency: 4,
       maxCompactionMs: 420_000,
       precompute: false,
-      tailToolMaxAgeMessages: 0,
-      tailToolMaxTokens: 0,
+      tailToolMaxAgeMessages: 2,
+      tailToolMaxTokens: 800,
       tailReasoningMaxTokens: 0,
     })
     expect("keepTokens" in resolved.config).toBe(false)

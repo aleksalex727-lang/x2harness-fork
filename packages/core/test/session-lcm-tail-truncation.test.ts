@@ -104,7 +104,7 @@ const sentText = (messages: ReadonlyArray<SessionMessage.Info>) =>
     .join("\n")
 
 describe("R4 tail truncation config", () => {
-  test("additive config fields default to 0 (off) and reject negative or fractional values", () => {
+  test("D-039: defaults enable R4 tail rule and config fields reject negative or fractional values", () => {
     expect(Schema.decodeUnknownSync(ConfigCompaction.Lcm)({})).toEqual({})
     const full = {
       tailToolMaxAgeMessages: 2,
@@ -118,10 +118,10 @@ describe("R4 tail truncation config", () => {
     const normalized = ConfigNormalize.normalize({ compaction: { lcm: full } })
     expect(normalized.type === "normalized" ? normalized.encoded.compaction : undefined).toEqual({ lcm: full })
 
-    expect(SessionLcm.DEFAULT_SETTINGS.tailToolMaxAgeMessages).toBe(0)
-    expect(SessionLcm.DEFAULT_SETTINGS.tailToolMaxTokens).toBe(0)
+    expect(SessionLcm.DEFAULT_SETTINGS.tailToolMaxAgeMessages).toBe(2)
+    expect(SessionLcm.DEFAULT_SETTINGS.tailToolMaxTokens).toBe(800)
     expect(SessionLcm.DEFAULT_SETTINGS.tailReasoningMaxTokens).toBe(0)
-    expect(SessionLcm.tailRuleFromSettings(SessionLcm.DEFAULT_SETTINGS)).toEqual(SessionLcm.TAIL_TRUNCATION_OFF)
+    expect(SessionLcm.tailRuleFromSettings(SessionLcm.DEFAULT_SETTINGS)).toEqual(RULE_R4)
 
     const r4 = SessionLcm.resolveConfig(
       { ...SessionLcm.DEFAULT_SETTINGS, engine: "lcm", ...full },

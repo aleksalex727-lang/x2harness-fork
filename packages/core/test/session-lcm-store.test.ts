@@ -399,7 +399,7 @@ describe("SessionLcm store, CAS, control and service", () => {
       const status = yield* lcm.status(sid, original, 2)
       expect(Schema.decodeUnknownSync(SessionLcmState.Status)(status)).toEqual(status)
       expect(status.engine).toBe("lcm")
-      expect(status.configuredEngine).toBe("native")
+      expect(status.configuredEngine).toBe("lcm")
       expect(status.roots.map((node) => node.id)).toEqual(["s1", "s2"])
       expect(status.nodes.map((node) => node.id)).toEqual(["s1", "s2"])
       expect(status.nodes[0].degraded).toBe(true)
@@ -487,7 +487,7 @@ describe("SessionLcm store, CAS, control and service", () => {
       yield* SessionLcm.writeControl(sid, { version: 1, mode: "active", maxNodeId: 0 })
       const lcm = yield* SessionLcm.Service
       expect(yield* lcm.resolve(sid)).toMatchObject({ ok: true, engine: "lcm", manualOnly: false })
-      expect(yield* lcm.resolve()).toMatchObject({ ok: true, engine: "native" })
+      expect(yield* lcm.resolve()).toMatchObject({ ok: true, engine: "lcm" })
       yield* SessionLcm.writeControl(sid, { version: 1, mode: "native", maxNodeId: 0 })
       expect(yield* lcm.resolve(sid)).toMatchObject({ ok: true, engine: "native" })
       yield* SessionLcm.writeControl(sid, { version: 1, mode: "manual", maxNodeId: 0 })

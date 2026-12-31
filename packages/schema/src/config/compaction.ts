@@ -41,7 +41,9 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   degradedWindow: PositiveInt.pipe(optional),
   degradedStopShare: StopShare.pipe(optional),
   degradedStopConsecutive: PositiveInt.pipe(optional),
-  degradedWarnShare: StopShare.pipe(optional),
+  degradedWarnShare: StopShare.pipe(optional).annotate({
+    description: "Degraded node share at which status warns (default: 0.15).",
+  }),
   contextScaffoldTokens: NonNegativeInt.pipe(optional),
   maxBilledTokens: PositiveInt.pipe(optional).annotate({
     description: "Maximum billed tokens allowed for one LCM compaction (default: 1350000).",
@@ -59,13 +61,13 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
     description: "Allow idempotent deferred background LCM precompute (default: false; gated by double-billing test).",
   }),
   tailToolMaxAgeMessages: NonNegativeInt.pipe(optional).annotate({
-    description: "Replace tail tool results at least N displayed messages old with an omission marker (0 disables; R4=2).",
+    description: "Replace tail tool results at least N displayed messages old with an omission marker (0 disables; default: 2, R4).",
   }),
   tailToolMaxTokens: NonNegativeInt.pipe(optional).annotate({
-    description: "Cap each newer tail tool result at this many g0-v1 tokens (0 disables; R4=800).",
+    description: "Cap each newer tail tool result at this many g0-v1 tokens (0 disables; default: 800, R4).",
   }),
   tailReasoningMaxTokens: NonNegativeInt.pipe(optional).annotate({
-    description: "Cap each tail assistant reasoning section at this many g0-v1 tokens (0 disables).",
+    description: "Cap each tail assistant reasoning section at this many g0-v1 tokens (0 disables; default: 0).",
   }),
 }) {}
 
@@ -81,7 +83,7 @@ export class Info extends Schema.Class<Info>("Config.Compaction")({
       'Room kept free below the model\'s context window before automatic compaction, as a share of the window from "1%" to "99%", such as "20%" to compact at 80% full. A token count is also accepted.',
   }),
   engine: Engine.pipe(optional).annotate({
-    description: "Compaction engine: native summary, lossless context management, or shadow comparison (default: native).",
+    description: "Compaction engine: native summary, lossless context management, or shadow comparison (default: lcm).",
   }),
   lcm: Lcm.pipe(optional).annotate({
     description: "Lossless context management tuning, used when compaction.engine is lcm or shadow.",

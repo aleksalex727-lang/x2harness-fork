@@ -55,7 +55,7 @@ export const DEFAULT_CONTEXT_SCAFFOLD_TOKENS = 20_565
 export const MAX_SUMMARY_OUTPUT_TOKENS = 22_980
 
 export const DEFAULT_SETTINGS: Settings = {
-  engine: "native",
+  engine: "lcm",
   chunkTokens: 30_000,
   summaryTokens: 1_200,
   condenseFanIn: 4,
@@ -74,8 +74,8 @@ export const DEFAULT_SETTINGS: Settings = {
   summaryMaxOutputTokens: MAX_SUMMARY_OUTPUT_TOKENS,
   maxCompactionMs: 420_000,
   precompute: false,
-  tailToolMaxAgeMessages: 0,
-  tailToolMaxTokens: 0,
+  tailToolMaxAgeMessages: 2,
+  tailToolMaxTokens: 800,
   tailReasoningMaxTokens: 0,
 }
 
