@@ -1467,7 +1467,6 @@ declare module "opencode:plugin" {
         chunkTokens?: number
         summaryTokens?: number
         condenseFanIn?: number
-        softRatio?: number
         maxExpandChars?: number
         summarizeTimeoutMs?: number
         shadowBudgetTokens?: number

@@ -20,7 +20,6 @@ export type Engine = typeof Engine.Type
 
 const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0))
 const FanIn = Schema.Int.check(Schema.isGreaterThanOrEqualTo(2))
-const SoftRatio = Schema.Finite.check(Schema.isBetween({ minimum: 0.1, maximum: 0.99 }))
 const ExpandChars = Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 32000 }))
 const StopShare = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }))
 const HeadlessOnDegraded = Schema.Literals(["continue", "fail"])
@@ -31,7 +30,6 @@ export class Lcm extends Schema.Class<Lcm>("Config.Compaction.Lcm")({
   }),
   summaryTokens: PositiveInt.pipe(optional),
   condenseFanIn: FanIn.pipe(optional),
-  softRatio: SoftRatio.pipe(optional),
   maxExpandChars: ExpandChars.pipe(optional),
   summarizeTimeoutMs: PositiveInt.pipe(optional).annotate({
     description: "Timeout for one LCM summary call in milliseconds (default: 124246; at least 3 ms per chunkTokens).",

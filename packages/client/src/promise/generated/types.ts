@@ -3101,7 +3101,6 @@ export type ConfigEntry =
             chunkTokens?: number
             summaryTokens?: number
             condenseFanIn?: number
-            softRatio?: number
             maxExpandChars?: number
             summarizeTimeoutMs?: number
             shadowBudgetTokens?: number

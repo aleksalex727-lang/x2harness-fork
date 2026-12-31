@@ -14334,13 +14334,6 @@ pub struct ConfigEntryDocumentInfoCompactionLcm {
     pub summary_tokens: Option<i64>,
     #[serde(rename = "condenseFanIn", default, skip_serializing_if = "Option::is_none")]
     pub condense_fan_in: Option<i64>,
-    #[serde(
-        rename = "softRatio",
-        default,
-        serialize_with = "crate::ser::option_number",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub soft_ratio: Option<f64>,
     #[serde(rename = "maxExpandChars", default, skip_serializing_if = "Option::is_none")]
     pub max_expand_chars: Option<i64>,
     #[serde(rename = "summarizeTimeoutMs", default, skip_serializing_if = "Option::is_none")]

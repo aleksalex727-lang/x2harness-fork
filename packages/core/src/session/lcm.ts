@@ -28,7 +28,6 @@ export type Settings = {
   chunkTokens: number
   summaryTokens: number
   condenseFanIn: number
-  softRatio: number
   maxExpandChars: number
   summarizeTimeoutMs: number
   shadowBudgetTokens: number
@@ -59,7 +58,6 @@ export const DEFAULT_SETTINGS: Settings = {
   chunkTokens: 30_000,
   summaryTokens: 1_200,
   condenseFanIn: 4,
-  softRatio: 0.75,
   maxExpandChars: 8_000,
   summarizeTimeoutMs: 124_246,
   shadowBudgetTokens: 50_000,
@@ -177,7 +175,6 @@ function invalidOption(settings: Settings): string | undefined {
   if (!isInt(settings.chunkTokens, 1)) return "chunkTokens"
   if (!isInt(settings.summaryTokens, 1)) return "summaryTokens"
   if (!isInt(settings.condenseFanIn, 2)) return "condenseFanIn"
-  if (!isShare(settings.softRatio, 0.1, 0.99)) return "softRatio"
   if (!isInt(settings.maxExpandChars, 1, 32_000)) return "maxExpandChars"
   if (!isInt(settings.summarizeTimeoutMs, 1) || settings.summarizeTimeoutMs < minSummaryTimeoutMs(settings.chunkTokens))
     return "summarizeTimeoutMs"

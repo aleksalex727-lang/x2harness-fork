@@ -97,7 +97,6 @@ export const lcm = observer({
           ...(compaction.lcm?.chunkTokens === undefined ? {} : { chunkTokens: compaction.lcm.chunkTokens }),
           ...(compaction.lcm?.summaryTokens === undefined ? {} : { summaryTokens: compaction.lcm.summaryTokens }),
           ...(compaction.lcm?.condenseFanIn === undefined ? {} : { condenseFanIn: compaction.lcm.condenseFanIn }),
-          ...(compaction.lcm?.softRatio === undefined ? {} : { softRatio: compaction.lcm.softRatio }),
           ...(compaction.lcm?.maxExpandChars === undefined ? {} : { maxExpandChars: compaction.lcm.maxExpandChars }),
           ...(compaction.lcm?.summarizeTimeoutMs === undefined
             ? {}

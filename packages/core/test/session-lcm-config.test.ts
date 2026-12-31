@@ -176,7 +176,6 @@ describe("ConfigCompaction engine/lcm normalization", () => {
       chunkTokens: 8000,
       summaryTokens: 900,
       condenseFanIn: 3,
-      softRatio: 0.6,
       maxExpandChars: 12000,
       summarizeTimeoutMs: 12345,
       summaryMaxOutputTokens: 16384,
@@ -227,9 +226,23 @@ describe("ConfigCompaction engine/lcm normalization", () => {
     expect(invalid.diagnostics.map((item) => [item.kind, item.path])).toEqual([
       ["invalid", ["compaction", "engine"]],
       ["invalid", ["compaction", "lcm", "chunkTokens"]],
-      ["invalid", ["compaction", "lcm", "softRatio"]],
       ["invalid", ["compaction", "lcm", "headlessOnDegraded"]],
+      ["unsupported", ["compaction", "lcm", "softRatio"]],
       ["unsupported", ["compaction", "lcm", "unknown"]],
+    ])
+  })
+
+  test("softRatio is unsupported and absent from defaults", () => {
+    expect(Object.hasOwn(ConfigCompaction.Lcm.fields, "softRatio")).toBe(false)
+    expect(Object.hasOwn(SessionLcm.DEFAULT_SETTINGS, "softRatio")).toBe(false)
+    const result = ConfigNormalize.normalize({
+      compaction: { engine: "lcm", lcm: { softRatio: 0.6 } },
+    })
+    expect(result.type).toBe("normalized")
+    if (result.type !== "normalized") return
+    expect(result.encoded.compaction).toEqual({ engine: "lcm" })
+    expect(result.diagnostics.map((item) => [item.kind, item.path])).toEqual([
+      ["unsupported", ["compaction", "lcm", "softRatio"]],
     ])
   })
 
@@ -277,7 +290,6 @@ describe("SessionLcm.resolveConfig", () => {
       chunkTokens: 30_000,
       summaryTokens: 1_200,
       condenseFanIn: 4,
-      softRatio: 0.75,
       maxExpandChars: 8_000,
       summarizeTimeoutMs: 124_246,
       summaryMaxOutputTokens: 22_980,
@@ -383,8 +395,6 @@ describe("SessionLcm.resolveConfig", () => {
       ["chunkTokens", 1.5],
       ["summaryTokens", 0],
       ["condenseFanIn", 1],
-      ["softRatio", 1.2],
-      ["softRatio", 0.05],
       ["maxExpandChars", 0],
       ["maxExpandChars", 32_001],
       ["summarizeTimeoutMs", 0],
@@ -445,7 +455,6 @@ describe("SessionLcm.resolveConfig properties", () => {
       "chunkTokens",
       "summaryTokens",
       "condenseFanIn",
-      "softRatio",
       "maxExpandChars",
       "summarizeTimeoutMs",
       "summaryMaxOutputTokens",
@@ -526,8 +535,7 @@ describe("ConfigObservers.lcm", () => {
             chunkTokens: 8000,
             summaryTokens: 900,
             condenseFanIn: 3,
-            softRatio: 0.6,
-            maxExpandChars: 12000,
+                  maxExpandChars: 12000,
             summarizeTimeoutMs: 24_000,
             summaryMaxOutputTokens: 16_384,
             shadowBudgetTokens: 1000,
@@ -559,8 +567,7 @@ describe("ConfigObservers.lcm", () => {
           chunkTokens: 8000,
           summaryTokens: 900,
           condenseFanIn: 3,
-          softRatio: 0.6,
-          maxExpandChars: 12000,
+              maxExpandChars: 12000,
           summarizeTimeoutMs: 24_000,
           summaryMaxOutputTokens: 16_384,
           shadowBudgetTokens: 1000,

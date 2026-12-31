@@ -21738,11 +21738,6 @@
                     "minimum": 2,
                     "maximum": 9007199254740991
                   },
-                  "softRatio": {
-                    "type": "number",
-                    "minimum": 0.1,
-                    "maximum": 0.99
-                  },
                   "maxExpandChars": {
                     "type": "integer",
                     "minimum": 1,
